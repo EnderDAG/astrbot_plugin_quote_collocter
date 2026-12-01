@@ -1465,6 +1465,28 @@ def get_alias_candidate(candidate_id: int):
     return _alias_candidate_dict(row) if row else None
 
 
+def load_confirmed_alias_metrics(limit: int = 2000) -> list:
+    """读取已确认俗名候选的置信度与出现次数，用于补齐旧别名记录的排序指标。"""
+    conn = _connect()
+    size = max(1, min(5000, int(limit or 2000)))
+    with _lock:
+        rows = conn.execute(
+            "SELECT alias_key, target_user_id, confidence, occurrences "
+            "FROM alias_candidate WHERE status = 'confirmed' "
+            "ORDER BY confidence DESC, occurrences DESC, updated_at DESC LIMIT ?",
+            (size,),
+        ).fetchall()
+    return [
+        {
+            "alias_key": str(row["alias_key"] or ""),
+            "target_user_id": str(row["target_user_id"] or ""),
+            "confidence": float(row["confidence"] or 0.0),
+            "occurrences": int(row["occurrences"] or 0),
+        }
+        for row in rows
+    ]
+
+
 def add_alias_candidate(
     group_id: str,
     alias_key: str,

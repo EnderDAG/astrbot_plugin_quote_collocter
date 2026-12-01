@@ -484,11 +484,52 @@ class IdentityStore:
             user["person_id"] = person_id
             self._ensure_person(state, person_id, user_id, now)
         self._normalize_locked(state)
+        self._hydrate_alias_metrics_locked(state)
         self._state = state
         if pid_dirty:
             # 给旧档案补齐稳定 pid 后立刻落盘，避免 pid 在每次重启后变化。
             self._save_locked()
         return state
+
+    def _hydrate_alias_metrics_locked(self, state: dict) -> None:
+        """为历史已确认 learned 别名补齐来自 alias_candidate 的真实置信度与出现次数。"""
+        aliases = state.get("aliases") or {}
+        need = [
+            (key, entry)
+            for key, entry in aliases.items()
+            if isinstance(entry, dict)
+            and str(entry.get("source") or "") == "learned"
+            and entry.get("confidence") is None
+        ]
+        if not need:
+            return
+        try:
+            metrics = quote_db.load_confirmed_alias_metrics()
+        except Exception:
+            return
+        by_pair: dict = {}
+        for item in metrics:
+            uid = str(item.get("target_user_id") or "").strip()
+            akey = str(item.get("alias_key") or "").strip()
+            if not uid or not akey:
+                continue
+            conf = float(item.get("confidence") or 0.0)
+            occ = int(item.get("occurrences") or 0)
+            prev = by_pair.get((uid, akey))
+            if prev is None or (conf, occ) > prev:
+                by_pair[(uid, akey)] = (conf, occ)
+        for key, entry in need:
+            uid = str(entry.get("user_id") or "").strip()
+            hit = by_pair.get((uid, key)) or by_pair.get(
+                (uid, self.name_key(entry.get("name") or ""))
+            )
+            if not hit:
+                continue
+            conf, occ = hit
+            if conf > 0:
+                entry["confidence"] = round(max(0.1, min(1.0, conf)), 4)
+            if occ > 0:
+                entry["count"] = max(int(entry.get("count") or 1), occ)
 
     def _normalize_locked(self, state: dict) -> None:
         """保证 users 与 persons 双向一致（合并/拆分/旧档案自动修复）。"""
@@ -847,41 +888,94 @@ class IdentityStore:
             user = (self._load_locked().get("users") or {}).get(user_id) or {}
             return json.loads(json.dumps(user))
 
-    def _preferred_name_locked(
-        self, state: dict, user_id: str, group_id: str = ""
+    @staticmethod
+    def _alias_effective_confidence(entry: dict) -> float:
+        if not isinstance(entry, dict):
+            return 0.0
+        raw = entry.get("confidence")
+        try:
+            val = float(raw)
+        except (TypeError, ValueError):
+            val = 0.0
+        if 0.0 < val <= 1.0:
+            return round(val, 4)
+        source = str(entry.get("source") or "").strip()
+        return float(STAR_ALIAS_CONFIDENCE.get(source, 0.8))
+
+    @staticmethod
+    def _alias_effective_count(entry: dict) -> int:
+        if not isinstance(entry, dict):
+            return 1
+        try:
+            cnt = int(entry.get("count") or 0)
+        except (TypeError, ValueError):
+            cnt = 0
+        try:
+            occ = int(entry.get("occurrences") or 0)
+        except (TypeError, ValueError):
+            occ = 0
+        return max(1, cnt, occ)
+
+    def _preferred_person_name_locked(
+        self, state: dict, user_ids, group_id: str = ""
     ) -> str:
-        """当前最合适的称呼：已确认俗名（同群优先、最新优先）→ 群名片/QQ 昵称。"""
-        uid = str(user_id or "").strip()
-        if not uid:
+        """当前最合适的称呼：已确认俗名（同群优先，按置信度与出现频率最高）→ 群名片/QQ 昵称。"""
+        uids = [str(uid or "").strip() for uid in (user_ids or []) if str(uid or "").strip()]
+        if not uids:
             return ""
+        wanted = set(uids)
         gid = str(group_id or "").strip()
         best = None
         aliases = state.get("aliases") or {}
         for entry in aliases.values():
             if not isinstance(entry, dict):
                 continue
-            if str(entry.get("user_id") or "").strip() != uid:
+            if str(entry.get("user_id") or "").strip() not in wanted:
                 continue
             if not entry.get("confirmed", True):
                 continue
-            if str(entry.get("source") or "") not in ("learned", "manual", "merge"):
+            source = str(entry.get("source") or "").strip()
+            if source not in ("learned", "manual", "merge"):
                 continue
             name = str(entry.get("name") or "").strip()
             if not name:
                 continue
+            egid = str(entry.get("group_id") or "").strip()
+            conf = self._alias_effective_confidence(entry)
+            cnt = self._alias_effective_count(entry)
             score = (
-                0 if gid and str(entry.get("group_id") or "") == gid else 1,
-                0 if str(entry.get("source") or "") == "learned" else 1,
-                len(name),
+                0 if (gid and egid == gid) else 1,
+                -conf,
+                -cnt,
+                STAR_ALIAS_SOURCE_RANK.get(source, 9),
                 -float(entry.get("last_seen") or entry.get("created_at") or 0),
+                len(name),
                 name,
             )
             if best is None or score < best[0]:
                 best = (score, name)
         if best:
             return best[1]
-        user = (state.get("users") or {}).get(uid) or {}
-        return identity_latest_name(user)
+        users = state.get("users") or {}
+        best_user = None
+        for uid in uids:
+            user = users.get(uid) or {}
+            latest = identity_latest_name(user)
+            if not latest:
+                continue
+            ts = float(user.get("last_seen") or 0.0)
+            if best_user is None or ts > best_user[0]:
+                best_user = (ts, latest)
+        return best_user[1] if best_user else ""
+
+    def _preferred_name_locked(
+        self, state: dict, user_id: str, group_id: str = ""
+    ) -> str:
+        """当前最合适的称呼：已确认俗名（置信度与出现频率最高）→ 群名片/QQ 昵称。"""
+        uid = str(user_id or "").strip()
+        if not uid:
+            return ""
+        return self._preferred_person_name_locked(state, [uid], group_id)
 
     def _display_name_locked(self, state: dict, user: dict) -> str:
         """对外的展示名：俗名优先。"""
@@ -893,20 +987,24 @@ class IdentityStore:
     ) -> str:
         """对外展示 / 归属使用的称呼：俗名优先，其次群名片或 QQ 当前昵称。"""
         uid = str(user_id or "").strip()
-        if not uid and person_id:
+        uids = [uid] if uid else []
+        if not uids and person_id:
             try:
                 detail = self.detail(person_id=str(person_id))
             except Exception:
                 detail = {}
-            users = detail.get("users") or []
-            uid = str((users[0] or {}).get("user_id") or "") if users else ""
-        if not uid:
+            uids = [
+                str((u or {}).get("user_id") or "").strip()
+                for u in (detail.get("users") or [])
+                if str((u or {}).get("user_id") or "").strip()
+            ]
+        if not uids:
             return ""
         with self._lock:
-            return self._preferred_name_locked(self._load_locked(), uid, group_id)
+            return self._preferred_person_name_locked(self._load_locked(), uids, group_id)
 
     def ai_name_hints(self, group_id: str = "", limit: int = 8) -> list:
-        """给大模型的人物称呼偏好：群昵称 → 已确认俗名（同群优先，最多 limit 条）。"""
+        """给大模型的人物称呼偏好：群昵称 → 已确认俗名（置信度与频率最高，最多 limit 条）。"""
         gid = str(group_id or "").strip()
         hints: list = []
         try:
@@ -920,7 +1018,8 @@ class IdentityStore:
                         continue
                     if not entry.get("confirmed", True):
                         continue
-                    if str(entry.get("source") or "") not in ("learned", "manual", "merge"):
+                    source = str(entry.get("source") or "").strip()
+                    if source not in ("learned", "manual", "merge"):
                         continue
                     name = str(entry.get("name") or "").strip()
                     uid = str(entry.get("user_id") or "").strip()
@@ -933,9 +1032,11 @@ class IdentityStore:
                         continue
                     score = (
                         0 if (gid and egid == gid) else 1,
-                        0 if str(entry.get("source") or "") == "learned" else 1,
-                        len(name),
+                        -self._alias_effective_confidence(entry),
+                        -self._alias_effective_count(entry),
+                        STAR_ALIAS_SOURCE_RANK.get(source, 9),
                         -float(entry.get("last_seen") or entry.get("created_at") or 0),
+                        len(name),
                         name,
                     )
                     current = best.get(uid)
@@ -978,10 +1079,15 @@ class IdentityStore:
             for user_id, user in users.items():
                 person_id = str(user.get("person_id") or "")
                 person = persons.get(person_id) or {}
+                member_uids = [
+                    str(uid)
+                    for uid in (person.get("user_ids") or [user_id])
+                    if str(uid).strip()
+                ]
                 rows[user_id] = {
                     "person_id": person_id,
                     "pid": str(person.get("pid") or person_key(person_id)),
-                    "display_name": self._preferred_name_locked(state, user_id),
+                    "display_name": self._preferred_person_name_locked(state, member_uids),
                     "avatar_sha": user.get("current_avatar") or "",
                 }
             return rows
@@ -1021,7 +1127,7 @@ class IdentityStore:
                     gid in (users[uid].get("groups") or {}) for uid in user_ids
                 ):
                     continue
-                display = ""
+                display = self._preferred_person_name_locked(state, user_ids, gid)
                 avatar_sha = ""
                 last_seen = 0.0
                 groups = set()
@@ -1035,11 +1141,19 @@ class IdentityStore:
                     if not display:
                         display = identity_latest_name(user)
                     names.extend(user.get("names") or [])
+                alias_rows = _star_alias_rows(state, user_ids, gid)
+                alias_keys = {row["key"] for row in alias_rows}
+                name_keys = set()
+                for item in names:
+                    nk = self.name_key((item or {}).get("name") or "")
+                    if nk and nk not in alias_keys:
+                        name_keys.add(nk)
                 if needle:
                     haystack = (
                         [display, person_id]
                         + [str(uid) for uid in user_ids]
                         + [str(item.get("name") or "") for item in names]
+                        + [str(row.get("name") or "") for row in alias_rows]
                     )
                     if not any(needle in item.lower() for item in haystack):
                         continue
@@ -1050,6 +1164,8 @@ class IdentityStore:
                         "user_ids": user_ids,
                         "display_name": display or user_ids[0],
                         "avatar_sha": avatar_sha,
+                        "alias_count": len(alias_keys),
+                        "name_count": len(name_keys),
                         "groups": sorted(groups),
                         "last_seen": last_seen,
                         "is_merged": len(user_ids) > 1,
@@ -1111,10 +1227,12 @@ class IdentityStore:
                     }
                 )
             rows.sort(key=lambda row: -float(row.get("last_seen") or 0))
-            first_uid = str(rows[0]["user_id"]) if rows else ""
+            member_uids = [str(row["user_id"]) for row in rows]
             return {
                 "display_name": (
-                    self._preferred_name_locked(state, first_uid) if first_uid else ""
+                    self._preferred_person_name_locked(state, member_uids)
+                    if member_uids
+                    else ""
                 ),
                 "avatar_sha": (rows[0].get("current_avatar") or "") if rows else "",
                 "person_id": pid,
@@ -1991,12 +2109,18 @@ class IdentityStore:
         if not entry:
             return {}
         key = self.name_key(name)
+        cand_conf = round(max(0.1, min(1.0, float(row.get("confidence") or 0.8))), 4)
+        cand_occ = max(1, int(row.get("occurrences") or 1))
         with self._lock:
             state = self._load_locked()
             current = state["aliases"].get(key)
             if isinstance(current, dict):
                 current["confirmed"] = True
                 current["source"] = "learned"
+                current["confidence"] = max(
+                    float(current.get("confidence") or 0.0), cand_conf
+                )
+                current["count"] = max(int(current.get("count") or 1), cand_occ)
                 self._save_locked()
                 entry = dict(current)
         try:
@@ -2090,8 +2214,8 @@ def _star_alias_rows(state: dict, uids, group_id: str = "") -> list:
                 "user_id": uid,
                 "group_id": egid,
                 "source": source,
-                "confidence": float(STAR_ALIAS_CONFIDENCE.get(source, 0.8)),
-                "count": int(entry.get("count") or 1),
+                "confidence": IdentityStore._alias_effective_confidence(entry),
+                "count": IdentityStore._alias_effective_count(entry),
                 "last_seen": float(
                     entry.get("last_seen") or entry.get("created_at") or 0.0
                 ),
@@ -2099,8 +2223,11 @@ def _star_alias_rows(state: dict, uids, group_id: str = "") -> list:
         )
     rows.sort(
         key=lambda row: (
+            -float(row["confidence"]),
+            -int(row["count"]),
             STAR_ALIAS_SOURCE_RANK.get(row["source"], 9),
             -row["last_seen"],
+            len(row["name"]),
             row["name"],
         )
     )
@@ -2131,7 +2258,7 @@ def _star_person_snapshot(state: dict, person_id: str = "", user_id: str = "", g
         uids,
         key=lambda item: float((users.get(item) or {}).get("last_seen") or 0.0),
     )
-    display = IDENTITY._preferred_name_locked(state, primary, group_id)
+    display = IDENTITY._preferred_person_name_locked(state, uids, group_id)
     if not display:
         display = identity_latest_name(users.get(primary) or {})
     if not display:
@@ -2313,6 +2440,7 @@ def star_map(
                     "name": row["name"],
                     "source": row["source"],
                     "confidence": round(float(row["confidence"]), 4),
+                    "count": int(row["count"]),
                     "group_id": row["group_id"],
                 }
                 for row in snapshot["alias_rows"]
@@ -2369,7 +2497,7 @@ def star_index(group_id: str = "", limit: int = STAR_INDEX_DEFAULT) -> dict:
                 uids,
                 key=lambda item: float((users.get(item) or {}).get("last_seen") or 0.0),
             )
-            display = IDENTITY._preferred_name_locked(state, primary, gid)
+            display = IDENTITY._preferred_person_name_locked(state, uids, gid)
             if not display:
                 display = identity_latest_name(users.get(primary) or {}) or primary
             display_key = _star_key(display)
