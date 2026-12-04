@@ -53,6 +53,7 @@ desc: |
 
   完整版本历史见 [CHANGELOG.md](https://github.com/EnderDAG/astrbot_plugin_quote_collocter/blob/main/CHANGELOG.md)。
 
+  **v3.5.0**：语录多人归属全面升级——支持单条/批量手动多选归属人物（含覆盖/追加模式与协作维护页追加/芯片移除），视觉语义自动识别多人对话并保护含逗号长昵称，按任意参与人筛选/召回与人物详情联动，排行/周报/年报/回应/星图按每人 +1 且图片总数去重不膨胀；同步双端（AstrBot + DSH）。
   **v3.4.1**：优化俗名学习逻辑——已忽略候选不再复活、同群已确认俗名不再错配他人、过滤泛称/亲属/头衔词、增量游标防重复消费，并注入说话人 QQ 与 @ 提及上下文提升指代准确度。
   **v3.4.0**：管理页展厅工程蓝图风升级、人物关系星图天体仪重构，以及语录人物优先显示名改为按置信度与出现频率最高的俗名。
   **v3.3.1**：AI 召回人物时识别「我 / 我的」自指，返回当前发言人身份（nickname / aliases / pid），人物召回上限提高到 8 张并附带总数；AI 不再把说话人本人的俗名当成别人，也不会把「还有更多」说成「就那几条」。
@@ -90,7 +91,7 @@ help: |
   开启群设置里的「让 AI 记住发过的语录」「允许 AI 语义召回并发送」后，机器人可以按语义检索并发送语录。
 
   数据保存在 data/plugin_data/quote_collocter/（quote.db 与 quotes_data/ 图片），备份整个目录即可。
-version: v3.4.1
+version: v3.5.0
 author: enderdag
 repo: https://github.com/EnderDAG/astrbot_plugin_quote_collocter
 astrbot_version: ">=4.17,<5"

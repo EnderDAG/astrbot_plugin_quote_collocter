@@ -37,6 +37,8 @@ from quote_core import (
     group_ids,
     list_image_files,
     load_settings,
+    quote_subject_user_ids,
+    quote_subjects_list,
 )
 from quote_identity import IDENTITY
 from quote_semantic import SEMANTIC, SEMANTIC_RUNNER, resolve_caption_provider_id, semantic_status_sync
@@ -341,7 +343,14 @@ def get_audit(audit_id: int) -> dict | None:
 
 _UNDO_FIELDS = {
     "restricted": ("restricted", "rating_source", "rating_reason"),
-    "assign": ("subject_user_id", "subject_name", "subject_source", "subject_raw_name"),
+    "assign": (
+        "subject_user_id",
+        "subject_user_ids",
+        "subject_name",
+        "subject_names",
+        "subject_source",
+        "subject_raw_name",
+    ),
     "tags": ("manual_tags",),
 }
 
@@ -457,12 +466,14 @@ def _quote_records(group_id: str, keyword: str = "", restricted_mode: str = "all
         text = " ".join([name, caption, " ".join(map(str, tags)), str(info.get("nickname") or "")]).lower()
         if kw and kw not in text:
             continue
-        uid = str(info.get("subject_user_id") or "")
-        if assigned_mode == "1" and not uid:
+        subjects = quote_subjects_list(info, summaries)
+        uids = [row["user_id"] for row in subjects]
+        if assigned_mode == "1" and not uids:
             continue
-        if assigned_mode == "0" and uid:
+        if assigned_mode == "0" and uids:
             continue
-        person = summaries.get(uid) if uid else None
+        first_sub = subjects[0] if subjects else {}
+        joined_names = "、".join(row["display_name"] for row in subjects if row.get("display_name"))
         out.append(
             {
                 "group_id": group_id,
@@ -472,9 +483,11 @@ def _quote_records(group_id: str, keyword: str = "", restricted_mode: str = "all
                 "caption": caption,
                 "tags": [str(t) for t in tags][:TAGS_MAX],
                 "tags_source": tags_source,
-                "speaker": str(info.get("subject_name") or sem.get("speaker") or ""),
-                "person_pid": str((person or {}).get("pid") or ""),
-                "person_name": str((person or {}).get("display_name") or ""),
+                "speaker": str(joined_names or info.get("subject_name") or sem.get("speaker") or ""),
+                "person_pid": str(first_sub.get("pid") or ""),
+                "person_pids": [row["pid"] for row in subjects if row.get("pid")],
+                "person_name": joined_names,
+                "subjects": subjects,
                 "restricted": restricted,
                 "rating_source": str(info.get("rating_source") or ""),
                 "semantic": str(sem.get("status") or ""),
@@ -497,18 +510,38 @@ def _thumb_bytes(group_id: str, name: str) -> tuple[bytes, str]:
     return _read_bytes(src, True, cache)
 
 
-def _assign_names(group_id: str, names: list[str], person_id: str) -> tuple[int, list[dict]]:
+def _assign_names(
+    group_id: str,
+    names: list[str],
+    person_id: str = "",
+    person_ids: list[str] | None = None,
+    mode: str = "replace",
+) -> tuple[int, list[dict]]:
     summaries = IDENTITY.summaries() or {}
-    if person_id:
-        detail = IDENTITY.detail(person_id=person_id)
-        uids = [str(u) for u in (detail.get("user_ids") or [])]
+    requested: list[str] = []
+    for raw in (person_ids or []):
+        pid = str(raw or "").strip()
+        if pid and pid not in requested:
+            requested.append(pid)
+    if person_id and str(person_id).strip() not in requested:
+        requested.insert(0, str(person_id).strip())
+
+    targets: list[tuple[str, str, str]] = []
+    seen_persons: set[str] = set()
+    for pid in requested:
+        detail = IDENTITY.detail(person_id=pid)
+        uids = [str(u) for u in (detail.get("user_ids") or []) if str(u)]
         if not uids:
             raise ValueError("person not found")
         actor = uids[0]
-        display = str((summaries.get(actor) or {}).get("display_name") or "")
-        patch = {"subject_user_id": actor, "subject_name": display, "subject_source": "manual"}
-    else:
-        patch = {"subject_user_id": "", "subject_name": "", "subject_source": ""}
+        canonical_pid = str(detail.get("person_id") or pid)
+        if canonical_pid in seen_persons:
+            continue
+        seen_persons.add(canonical_pid)
+        display = str((summaries.get(actor) or {}).get("display_name") or detail.get("display_name") or "")
+        targets.append((actor, display, canonical_pid))
+
+    mode_val = str(mode or "replace").strip().lower()
     changed = 0
     body: list[dict] = []
     valid = {str((f or {}).get("name") or "") for f in list_image_files(group_id) if isinstance(f, dict)}
@@ -516,6 +549,38 @@ def _assign_names(group_id: str, names: list[str], person_id: str) -> tuple[int,
         if name not in valid:
             continue
         before = dict((META.load(group_id) or {}).get("items", {}).get(name) or {})
+        if not targets and mode_val != "add":
+            patch = {
+                "subject_user_id": "",
+                "subject_user_ids": [],
+                "subject_name": "",
+                "subject_names": [],
+                "subject_source": "",
+            }
+        else:
+            merged_uids: list[str] = []
+            merged_names: list[str] = []
+            merged_pids: set[str] = set()
+            if mode_val == "add":
+                for existing in quote_subjects_list(before, summaries):
+                    ep = existing.get("person_id") or existing["user_id"]
+                    if ep not in merged_pids:
+                        merged_pids.add(ep)
+                        merged_uids.append(existing["user_id"])
+                        merged_names.append(existing["display_name"])
+            for actor, display, cpid in targets:
+                if cpid in merged_pids or actor in merged_uids:
+                    continue
+                merged_pids.add(cpid)
+                merged_uids.append(actor)
+                merged_names.append(display)
+            patch = {
+                "subject_user_id": merged_uids[0] if merged_uids else "",
+                "subject_user_ids": merged_uids,
+                "subject_name": "、".join(n for n in merged_names if n),
+                "subject_names": merged_names,
+                "subject_source": "manual" if merged_uids else "",
+            }
         META.update(group_id, name, patch)
         after = dict((META.load(group_id) or {}).get("items", {}).get(name) or {})
         body.append({"name": name, "before": before, "after": after})
@@ -878,17 +943,23 @@ async def handle_assign(request: web.Request) -> web.Response:
     if not names or len(names) > 200:
         return web.json_response({"error": "bad names"}, status=400)
     person_id = str(data.get("person_id") or "")
+    raw_pids = data.get("person_ids")
+    person_ids = [str(p) for p in raw_pids if str(p or "").strip()] if isinstance(raw_pids, list) else []
+    mode = str(data.get("mode") or "replace").strip().lower()
+    if mode not in ("replace", "add"):
+        mode = "replace"
     try:
-        changed, body = await asyncio.to_thread(_assign_names, group_id, names, person_id)
+        changed, body = await asyncio.to_thread(_assign_names, group_id, names, person_id, person_ids, mode)
     except ValueError:
         return web.json_response({"error": "target person not found"}, status=400)
+    target_label = "、".join(person_ids) if person_ids else (person_id or "未归属")
     add_audit(
         group_id,
         session["qq"],
         _display_name(session["qq"], group_id),
         "web",
         "assign",
-        f"{len(names)} 张 -> {person_id or '未归属'}",
+        f"{len(names)} 张 -> {target_label}",
         None,
         body[:20],
         _client_ip(request),

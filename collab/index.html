@@ -173,6 +173,7 @@
   <button class="btn" id="btn-person-search">找人</button>
   <select id="person-list"></select>
   <button class="btn primary" id="btn-assign">归属此人物</button>
+  <button class="btn" id="btn-assign-add">＋追加人物</button>
   <button class="btn" id="btn-unassign">清除归属</button>
 </div>
 <div class="lightbox hidden" id="lightbox">
@@ -201,8 +202,13 @@
           <input id="lb-person-q" placeholder="搜索人物昵称 / pid" />
           <button class="btn" id="lb-person-search">找人</button>
           <select id="lb-person-list"></select>
-          <button class="btn primary" id="lb-assign">归属此人</button>
+          <button class="btn primary" id="lb-assign">设为归属</button>
+          <button class="btn" id="lb-assign-add">＋追加人物</button>
           <button class="btn" id="lb-unassign">清除归属</button>
+        </div>
+        <div class="lb-edit-row" id="lb-subject-chips-row">
+          <span class="lb-edit-label">当前归属</span>
+          <div class="lb-tag-chips" id="lb-subject-chips"></div>
         </div>
         <div class="lb-edit-row">
           <span class="lb-edit-label">标签</span>
@@ -411,7 +417,15 @@
     $("lb-name").textContent = it.name;
     $("lb-cap").textContent = it.caption || "（未语义化）";
     const who = it.person_name || it.speaker || "未归属";
-    $("lb-who").textContent = "人物：" + who + (it.person_pid ? " · " + it.person_pid : "") + (it.restricted ? " · 限制级" : "");
+    const pidsText = (it.person_pids && it.person_pids.length) ? it.person_pids.join(" / ") : (it.person_pid || "");
+    $("lb-who").textContent = "人物：" + who + (pidsText ? " · " + pidsText : "") + (it.restricted ? " · 限制级" : "");
+    const subs = Array.isArray(it.subjects) ? it.subjects : [];
+    const subChips = $("lb-subject-chips");
+    if (subChips) {
+      subChips.innerHTML = subs.length
+        ? subs.map((s) => `<span class="lb-tag-chip">${esc(s.display_name || s.user_id)}<button class="x" type="button" data-rm-sub="${esc(s.pid || s.person_id || s.user_id)}" title="移除此人">×</button></span>`).join("")
+        : '<span class="hint">暂无归属人物</span>';
+    }
     $("lb-tags").innerHTML = (it.tags || []).map((t) => `<span>${esc(t)}</span>`).join("");
     state.lbTags = (it.tags || []).slice(0, 10);
     state.lbTagsDirty = false;
@@ -468,13 +482,32 @@
       $("lb-person-list").innerHTML = state.lbPeople.map((p) => `<option value="${esc(p.pid)}">${esc(p.name)}（${p.count} 张）</option>`).join("") || '<option value="">无匹配人物</option>';
     } catch (e) { toast(e.message); }
   }
-  async function lbAssign(pid) {
+  async function lbAssign(pid, mode) {
     const it = lightboxItem();
     if (!it) return;
     if (pid === null) return toast("请先选择人物");
+    if (mode === "add" && !pid) return toast("请先选择人物");
     try {
-      const r = await api("assign", { method: "POST", body: JSON.stringify({ group_id: state.me.group_id, names: [it.name], person_id: pid }) });
-      toast(pid ? `已归属 ${r.updated} 张` : `已清除归属 ${r.updated} 张`);
+      const payload = mode === "add"
+        ? { group_id: state.me.group_id, names: [it.name], person_ids: [pid], mode: "add" }
+        : { group_id: state.me.group_id, names: [it.name], person_id: pid, mode: "replace" };
+      const r = await api("assign", { method: "POST", body: JSON.stringify(payload) });
+      toast(mode === "add" ? `已追加归属 ${r.updated} 张` : (pid ? `已归属 ${r.updated} 张` : `已清除归属 ${r.updated} 张`));
+      await reloadKeepingLightbox(it.name);
+    } catch (e) { toast("失败：" + e.message); }
+  }
+  async function lbRemoveSubject(key) {
+    const it = lightboxItem();
+    if (!it || !key) return;
+    const remain = (it.subjects || [])
+      .map((s) => s.pid || s.person_id || s.user_id)
+      .filter((k) => k && k !== key);
+    try {
+      const payload = remain.length
+        ? { group_id: state.me.group_id, names: [it.name], person_ids: remain, mode: "replace" }
+        : { group_id: state.me.group_id, names: [it.name], person_id: "", mode: "replace" };
+      await api("assign", { method: "POST", body: JSON.stringify(payload) });
+      toast("已移除归属人物");
       await reloadKeepingLightbox(it.name);
     } catch (e) { toast("失败：" + e.message); }
   }
@@ -536,12 +569,15 @@
       await loadQuotes(state.page);
     } catch (e) { toast("失败：" + e.message); }
   }
-  async function assign(personId) {
+  async function assign(personId, mode) {
     const names = selectedNames();
     if (!names.length) return;
     try {
-      const r = await api("assign", { method: "POST", body: JSON.stringify({ group_id: state.me.group_id, names, person_id: personId }) });
-      toast(`已归属 ${r.updated} 张`);
+      const payload = mode === "add"
+        ? { group_id: state.me.group_id, names, person_ids: [personId], mode: "add" }
+        : { group_id: state.me.group_id, names, person_id: personId, mode: "replace" };
+      const r = await api("assign", { method: "POST", body: JSON.stringify(payload) });
+      toast(mode === "add" ? `已追加归属 ${r.updated} 张` : (personId ? `已归属 ${r.updated} 张` : `已清除归属 ${r.updated} 张`));
       await loadQuotes(state.page);
     } catch (e) { toast("失败：" + e.message); }
   }
@@ -609,8 +645,15 @@
   $("lb-unmark").onclick = () => lbMarkRestricted(false);
   $("lb-person-search").onclick = () => lbSearchPeople();
   $("lb-person-q").addEventListener("keydown", (ev) => { if (ev.key === "Enter") lbSearchPeople(); });
-  $("lb-assign").onclick = () => lbAssign($("lb-person-list").value);
-  $("lb-unassign").onclick = () => lbAssign("");
+  $("lb-assign").onclick = () => lbAssign($("lb-person-list").value, "replace");
+  $("lb-assign-add").onclick = () => lbAssign($("lb-person-list").value, "add");
+  $("lb-unassign").onclick = () => lbAssign("", "replace");
+  if ($("lb-subject-chips")) {
+    $("lb-subject-chips").addEventListener("click", (ev) => {
+      const btn = ev.target.closest("[data-rm-sub]");
+      if (btn) lbRemoveSubject(btn.getAttribute("data-rm-sub"));
+    });
+  }
   $("lb-tag-add").onclick = () => lbAddTag();
   $("lb-tag-new").addEventListener("keydown", (ev) => { if (ev.key === "Enter") { ev.preventDefault(); lbAddTag(); } });
   $("lb-tag-chips").addEventListener("click", (ev) => {
@@ -638,8 +681,9 @@
   $("btn-unmark").onclick = () => markRestricted(false);
   $("btn-person-search").onclick = () => searchPeople().catch((e) => toast(e.message));
   $("person-q").addEventListener("keydown", (ev) => { if (ev.key === "Enter") searchPeople().catch((e) => toast(e.message)); });
-  $("btn-assign").onclick = () => { const pid = $("person-list").value; if (!pid) return toast("先选择人物"); assign(pid); };
-  $("btn-unassign").onclick = () => assign("");
+  $("btn-assign").onclick = () => { const pid = $("person-list").value; if (!pid) return toast("先选择人物"); assign(pid, "replace"); };
+  $("btn-assign-add").onclick = () => { const pid = $("person-list").value; if (!pid) return toast("先选择人物"); assign(pid, "add"); };
+  $("btn-unassign").onclick = () => assign("", "replace");
   $("btn-sem-refresh").onclick = () => loadSemantic().catch((e) => toast(e.message));
   $("sem-status").addEventListener("change", () => loadSemantic().catch((e) => toast(e.message)));
   $("sem-list").addEventListener("click", (ev) => { const b = ev.target.closest("[data-retry]"); if (b) retrySemantic(b.getAttribute("data-retry")); });

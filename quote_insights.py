@@ -9,7 +9,7 @@ import time
 
 from astrbot.api import logger
 
-from quote_core import META, group_ids, list_image_files
+from quote_core import META, group_ids, list_image_files, quote_subject_user_ids
 from quote_identity import IDENTITY
 from quote_reactions import annual_summary_sync as _annual_reactions_sync
 from quote_semantic import SEMANTIC
@@ -114,7 +114,7 @@ def person_timeline_sync(pid: str, group_id: str = "") -> dict:
     last_ts = 0.0
     total = 0
     for gid, _name, info, sem, ts in _iter_quotes(group_id):
-        if str(info.get("subject_user_id") or "") not in uids:
+        if not (set(quote_subject_user_ids(info)) & uids):
             continue
         total += 1
         if ts:
@@ -195,11 +195,15 @@ def annual_report_sync(pid: str, year: int = 0, group_id: str = "") -> dict:
         if not ts or ts < start or ts >= end:
             continue
         total_year += 1
-        subject_uid = str(info.get("subject_user_id") or "")
-        if subject_uid:
-            key = subject_by_pid.get(subject_uid) or subject_uid
+        subject_uids = quote_subject_user_ids(info)
+        seen_pids = set()
+        for suid in subject_uids:
+            key = subject_by_pid.get(suid) or suid
+            if key in seen_pids:
+                continue
+            seen_pids.add(key)
             per_person_year[key] = per_person_year.get(key, 0) + 1
-        if subject_uid not in uids:
+        if not (set(subject_uids) & uids):
             continue
         mine_total += 1
         local = time.localtime(ts)

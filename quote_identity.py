@@ -2383,8 +2383,9 @@ def star_map(
     total_quotes = 0
     last_ts = 0.0
     for item_gid, _name, info in _star_iter_items(gid):
-        subject_uid = str(info.get("subject_user_id") or "").strip()
-        if subject_uid not in uids:
+        subject_uids = quote_subject_user_ids(info)
+        matched_idx = next((idx for idx, u in enumerate(subject_uids) if u in uids), -1)
+        if matched_idx < 0:
             continue
         total_quotes += 1
         groups.add(item_gid)
@@ -2393,7 +2394,13 @@ def star_map(
         except (TypeError, ValueError):
             ts = 0.0
         last_ts = max(last_ts, ts)
-        subject_name = str(info.get("subject_name") or "").strip()
+        subject_names = quote_subject_names(info)
+        if len(subject_uids) == 1:
+            subject_name = str(info.get("subject_name") or "").strip()
+        elif matched_idx < len(subject_names):
+            subject_name = str(subject_names[matched_idx] or "").strip()
+        else:
+            subject_name = ""
         subject_key = _star_key(subject_name)
         if subject_key:
             row = subjects.setdefault(
@@ -2538,24 +2545,39 @@ def star_index(group_id: str = "", limit: int = STAR_INDEX_DEFAULT) -> dict:
                     "_alias_keys": alias_keys,
                 }
             )
-    quote_counts: dict = {}
+    uid_to_pid: dict = {}
+    for row in rows:
+        for uid in row["user_ids"]:
+            uid_to_pid[uid] = row["person_id"]
+    quote_counts_by_pid: dict = {}
     nickname_keys: dict = {}
     quote_groups: dict = {}
     for item_gid, _name, info in _star_iter_items(gid):
-        subject_uid = str(info.get("subject_user_id") or "").strip()
-        if not subject_uid:
+        subject_uids = quote_subject_user_ids(info)
+        if not subject_uids:
             continue
-        quote_counts[subject_uid] = quote_counts.get(subject_uid, 0) + 1
-        quote_groups.setdefault(subject_uid, set()).add(item_gid)
-        subject_key = _star_key(info.get("subject_name"))
-        if subject_key:
-            nickname_keys.setdefault(subject_uid, set()).add(subject_key)
+        subject_names = quote_subject_names(info)
+        seen_pids: set[str] = set()
+        for idx, subject_uid in enumerate(subject_uids):
+            pid_key = uid_to_pid.get(subject_uid) or subject_uid
+            if pid_key not in seen_pids:
+                seen_pids.add(pid_key)
+                quote_counts_by_pid[pid_key] = quote_counts_by_pid.get(pid_key, 0) + 1
+            quote_groups.setdefault(subject_uid, set()).add(item_gid)
+            sname = (
+                str(info.get("subject_name") or "").strip()
+                if len(subject_uids) == 1
+                else (str(subject_names[idx] or "").strip() if idx < len(subject_names) else "")
+            )
+            subject_key = _star_key(sname)
+            if subject_key:
+                nickname_keys.setdefault(subject_uid, set()).add(subject_key)
     items: list = []
     for row in rows:
         uids = row.pop("user_ids")
         display_key = row["_display_key"]
         alias_keys = row["_alias_keys"]
-        quotes = sum(int(quote_counts.get(uid, 0)) for uid in uids)
+        quotes = int(quote_counts_by_pid.get(row["person_id"], 0))
         nickname_set = set()
         groups = set(row["groups"])
         for uid in uids:

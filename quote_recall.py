@@ -232,12 +232,21 @@ def recall_candidates_sync(
         if score < min_score:
             continue
         speaker = str(entry.get("speaker") or "").strip()
-        subject_uid = ""
-        try:
-            subject_uid = str((meta_items.get(name) or {}).get("subject_user_id") or "")
-        except Exception:
-            subject_uid = ""
-        who, pid = _who_for(entry, subject_uid)
+        info = meta_items.get(name) or {}
+        subject_uids = quote_subject_user_ids(info)
+        subject_uid = subject_uids[0] if subject_uids else ""
+        if len(subject_uids) > 1:
+            who_parts = []
+            seen_who = set()
+            for suid in subject_uids:
+                w, _ = _who_for(entry, suid)
+                if w and w not in seen_who:
+                    seen_who.add(w)
+                    who_parts.append(w)
+            who = "、".join(who_parts) if who_parts else _who_for(entry, subject_uid)[0]
+            _, pid = _who_for(entry, subject_uid)
+        else:
+            who, pid = _who_for(entry, subject_uid)
         scored.append(
             {
                 "id": name,
@@ -278,9 +287,11 @@ def recall_person_quotes_sync(
     for raw_name, info in (meta_items or {}).items():
         if not isinstance(info, dict):
             continue
-        uid = str(info.get("subject_user_id") or "").strip()
-        if uid not in wanted:
+        uids = quote_subject_user_ids(info)
+        matched_uids = [u for u in uids if u in wanted]
+        if not matched_uids:
             continue
+        uid = matched_uids[0]
         try:
             name = safe_image_name(str(raw_name))
         except ValueError:
@@ -295,15 +306,20 @@ def recall_person_quotes_sync(
         if not isinstance(entry, dict):
             entry = {}
         speaker = str(entry.get("speaker") or "").strip()
-        who = ""
-        try:
-            who = _clean_ai_name(IDENTITY.preferred_name(uid, group_id=gid))
-        except Exception:
-            who = ""
-        if not who:
-            who = _clean_ai_name((summaries.get(uid) or {}).get("display_name"))
-        if not who:
-            who = _clean_speaker_name(speaker) or "群友"
+        who_parts = []
+        seen_who = set()
+        for suid in uids:
+            part = ""
+            try:
+                part = _clean_ai_name(IDENTITY.preferred_name(suid, group_id=gid))
+            except Exception:
+                part = ""
+            if not part:
+                part = _clean_ai_name((summaries.get(suid) or {}).get("display_name"))
+            if part and part not in seen_who:
+                seen_who.add(part)
+                who_parts.append(part)
+        who = "、".join(who_parts) if who_parts else (_clean_speaker_name(speaker) or "群友")
         pid = str((summaries.get(uid) or {}).get("pid") or "") or person_key(
             (summaries.get(uid) or {}).get("person_id")
         )

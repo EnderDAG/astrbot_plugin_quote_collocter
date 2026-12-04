@@ -344,10 +344,25 @@ async def caption_quote(context, provider_id: str, path: Path, hint: str = "") -
             for tag in (payload.get("tags") or [])
             if str(tag).strip()
         ]
+        raw_speakers = payload.get("speakers")
+        speakers: list[str] = []
+        seen_sp: set[str] = set()
+        if isinstance(raw_speakers, list):
+            for sp in raw_speakers:
+                val = str(sp or "").strip()[:64]
+                if val and val not in seen_sp:
+                    seen_sp.add(val)
+                    speakers.append(val)
+        primary_speaker = str(payload.get("speaker") or "").strip()[:80]
+        if primary_speaker and not speakers:
+            speakers = [primary_speaker]
+        elif speakers and not primary_speaker:
+            primary_speaker = " / ".join(speakers)[:80]
         return {
             "caption": str(payload.get("caption") or "").strip()[:160],
             "visible_text": str(payload.get("visible_text") or "").strip()[:4000],
-            "speaker": str(payload.get("speaker") or "").strip()[:80],
+            "speaker": primary_speaker,
+            "speakers": speakers[:6],
             "tone": str(payload.get("tone") or "").strip()[:24],
             "tags": tags[:10],
         }
@@ -491,8 +506,11 @@ class SemanticStore:
         dimension: int,
         signature: str,
         speaker: str = "",
+        speakers: list | None = None,
         person_id: str = "",
+        person_ids: list | None = None,
         user_id: str = "",
+        user_ids: list | None = None,
         speaker_source: str = "",
     ) -> None:
         gid = str(group_id)
@@ -502,11 +520,18 @@ class SemanticStore:
             previous = previous if isinstance(previous, dict) else {}
             if signature:
                 data["signature"] = signature
+            resolved_speakers = [
+                str(item).strip()[:64]
+                for item in (speakers if speakers else (fields.get("speakers") or []))
+                if str(item).strip()
+            ][:6]
+            resolved_speaker = speaker or fields.get("speaker") or (" / ".join(resolved_speakers)[:80] if resolved_speakers else "")
             entry = {
                 "status": "done",
                 "caption": fields.get("caption") or "",
                 "visible_text": fields.get("visible_text") or "",
-                "speaker": speaker or fields.get("speaker") or "",
+                "speaker": resolved_speaker,
+                "speakers": resolved_speakers,
                 "tone": fields.get("tone") or "",
                 "tags": list(fields.get("tags") or []),
                 "vector": list(vector),
@@ -514,9 +539,13 @@ class SemanticStore:
                 "checked_at": time.time(),
             }
             # 已由人物档案确定的归属优先保留，重跑语义化不能把它冲掉
-            if person_id:
-                entry["person_id"] = person_id
-                entry["user_id"] = user_id
+            if person_id or person_ids or user_ids:
+                pids = [str(p) for p in (person_ids or ([person_id] if person_id else [])) if str(p)]
+                uids = [str(u) for u in (user_ids or ([user_id] if user_id else [])) if str(u)]
+                entry["person_id"] = pids[0] if pids else person_id
+                entry["person_ids"] = pids
+                entry["user_id"] = uids[0] if uids else user_id
+                entry["user_ids"] = uids
                 entry["speaker_source"] = speaker_source or "identity"
                 entry["speaker_at"] = time.time()
             else:
@@ -569,15 +598,21 @@ class SemanticStore:
         name: str,
         speaker: str,
         *,
+        speakers: list | None = None,
         person_id: str = "",
+        person_ids: list | None = None,
         user_id: str = "",
+        user_ids: list | None = None,
         flush: bool = True,
     ) -> bool:
-        """把已识别的人物档案反向写回语义索引的 speaker（向量文本不含 speaker，无需重算）。"""
+        """把已识别的人物档案反向写回语义索引的 speaker（支持多人；向量文本不含 speaker，无需重算）。"""
         gid = str(group_id)
         text = str(speaker or "").strip()
         if not text:
             return False
+        pids = [str(p) for p in (person_ids or ([person_id] if person_id else [])) if str(p)]
+        uids = [str(u) for u in (user_ids or ([user_id] if user_id else [])) if str(u)]
+        sp_list = [str(s).strip()[:64] for s in (speakers or []) if str(s).strip()][:6]
         with self._lock:
             data = self.load(gid)
             entry = data["items"].get(name)
@@ -585,14 +620,23 @@ class SemanticStore:
                 return False
             if (
                 entry.get("speaker") == text
-                and str(entry.get("person_id") or "") == str(person_id or "")
-                and str(entry.get("user_id") or "") == str(user_id or "")
+                and str(entry.get("person_id") or "") == str(pids[0] if pids else person_id or "")
+                and str(entry.get("user_id") or "") == str(uids[0] if uids else user_id or "")
+                and list(entry.get("user_ids") or []) == uids
             ):
                 return False
             entry["speaker"] = text
-            if person_id:
+            if sp_list:
+                entry["speakers"] = sp_list
+            if pids:
+                entry["person_id"] = pids[0]
+                entry["person_ids"] = pids
+            elif person_id:
                 entry["person_id"] = str(person_id)
-            if user_id:
+            if uids:
+                entry["user_id"] = uids[0]
+                entry["user_ids"] = uids
+            elif user_id:
                 entry["user_id"] = str(user_id)
             entry["speaker_source"] = "identity"
             entry["speaker_at"] = time.time()
@@ -779,14 +823,22 @@ class SemanticRunner:
             dimension = len(vector)
             await asyncio.to_thread(SEMANTIC.set_signature, gid, embedding, signature)
         speaker = ""
+        speakers: list[str] = []
         person_id = ""
+        person_ids: list[str] = []
         uid = ""
-        # 人物档案已指定归属时，语义 speaker 用档案里的规范名，重跑语义化不丢
-        if isinstance(subject, dict) and subject.get("subject_user_id"):
-            uid = str(subject["subject_user_id"])
-            row = IDENTITY.summaries().get(uid) or {}
-            speaker = str(row.get("display_name") or subject.get("subject_name") or "")
-            person_id = str(row.get("person_id") or f"p_{uid}")
+        user_ids: list[str] = []
+        # 人物档案已指定归属时，语义 speaker 用档案里的规范名（支持多人），重跑语义化不丢
+        if isinstance(subject, dict):
+            from quote_core import quote_subjects_list
+            subjects = quote_subjects_list(subject, IDENTITY.summaries())
+            if subjects:
+                user_ids = [row["user_id"] for row in subjects if row.get("user_id")]
+                person_ids = [row["person_id"] or f"p_{row['user_id']}" for row in subjects]
+                speakers = [row["display_name"] for row in subjects if row.get("display_name")]
+                uid = user_ids[0] if user_ids else ""
+                person_id = person_ids[0] if person_ids else ""
+                speaker = "、".join(speakers)
         await asyncio.to_thread(
             SEMANTIC.record_success,
             gid,
@@ -796,8 +848,11 @@ class SemanticRunner:
             dimension=dimension,
             signature=signature,
             speaker=speaker,
+            speakers=speakers,
             person_id=person_id,
+            person_ids=person_ids,
             user_id=uid,
+            user_ids=user_ids,
             speaker_source="identity" if uid else "",
         )
         try:

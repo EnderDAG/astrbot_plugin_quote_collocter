@@ -8,7 +8,7 @@ from astrbot.api import logger
 
 import quote_db
 import quote_reactions
-from quote_core import META, group_ids, list_image_files
+from quote_core import META, group_ids, list_image_files, quote_subject_user_ids
 from quote_identity import IDENTITY, _clean_ai_name
 from quote_semantic import SEMANTIC
 
@@ -79,8 +79,12 @@ def weekly_report_sync(group_id: str, now: float = None, offset: int = 0) -> dic
             if name:
                 names.append(name)
             info = meta_items.get(name) or {}
-            uid = str(info.get("subject_user_id") or "").strip()
-            if uid:
+            seen_pids = set()
+            for uid in quote_subject_user_ids(info):
+                pid_key = str((summaries.get(uid) or {}).get("person_id") or "") or uid
+                if pid_key in seen_pids:
+                    continue
+                seen_pids.add(pid_key)
                 persons[uid] = persons.get(uid, 0) + 1
             submitter = str(info.get("user_id") or "").strip()
             if submitter:

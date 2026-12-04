@@ -133,7 +133,7 @@ from quote_core import *  # noqa: F401,F403
 
 PLUGIN_NAME = "quote_collocter"
 
-PLUGIN_VERSION = "3.4.1"
+PLUGIN_VERSION = "3.5.0"
 
 # v3.0.1 起插件自身数据（含语录图片、缩略图）统一放在 plugin_data/quote_collocter/ 下
 PLUGIN_DATA_DIR = Path("data") / "plugin_data" / PLUGIN_NAME
@@ -185,7 +185,8 @@ SEMANTIC_SYSTEM_PROMPT = (
     "只输出一个 JSON 对象，不要解释，不要 markdown 代码块。字段如下：\n"
     '{"visible_text": "图中出现的文字，逐字转录、不要翻译、不要概括，没有则空字符串",'
     '"caption": "一句话说明这条语录在讲什么，20 字以内中文",'
-    '"speaker": "说话人或被调侃者（只填群名片/昵称本身，忽略 LV 等级、群头衔、群主/管理员徽章、签名档等附加文字），无法判断填空字符串",'
+    '"speaker": "主要说话人或被调侃者（只填群名片/昵称本身，忽略 LV 等级、群头衔、群主/管理员徽章、签名档等附加文字），无法判断填空字符串",'
+    '"speakers": ["若图中为多人对话/多人名场面，按出现顺序列出所有说话人或被调侃者的群名片/昵称，最多 4 个；单人可只填 1 个，无法判断填空数组"],'
     '"tone": "从 搞笑|吐槽|嘲讽|认真|伤感|暧昧|愤怒|无语 中选一个最贴近的",'
     '"tags": ["3-8 个中文关键词，覆盖人名、梗、话题、情绪，便于检索"]}'
 )
@@ -343,6 +344,82 @@ def safe_group_id(raw) -> str:
     if not gid or len(gid) > 32 or not re.fullmatch(r"[A-Za-z0-9_.\-]+", gid):
         raise ValueError("群号非法")
     return gid
+
+
+def quote_subject_user_ids(info) -> list[str]:
+    """返回一条语录归属的所有 QQ 号（兼容旧单人 subject_user_id 与新多人 subject_user_ids）。"""
+    if not isinstance(info, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    raw_list = info.get("subject_user_ids")
+    if isinstance(raw_list, (list, tuple)):
+        for item in raw_list:
+            uid = str(item or "").strip()
+            if uid and uid not in seen:
+                seen.add(uid)
+                out.append(uid)
+    primary = str(info.get("subject_user_id") or "").strip()
+    if primary and primary not in seen:
+        out.insert(0, primary)
+    return out
+
+
+def quote_subject_names(info) -> list[str]:
+    """返回一条语录记录的归属名称列表（兼容旧单人 subject_name 与新多人 subject_names）。"""
+    if not isinstance(info, dict):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    raw_list = info.get("subject_names")
+    if isinstance(raw_list, (list, tuple)):
+        for item in raw_list:
+            name = str(item or "").strip()
+            if name and name not in seen:
+                seen.add(name)
+                out.append(name)
+    if not out:
+        primary = str(info.get("subject_name") or "").strip()
+        if primary:
+            out.append(primary)
+    return out
+
+
+def quote_subjects_list(info, people: dict | None = None) -> list[dict]:
+    """组装结构化多人归属列表，按 person_id 去重并补全最新显示名与头像。"""
+    uids = quote_subject_user_ids(info)
+    if not uids:
+        return []
+    summaries = people if isinstance(people, dict) else {}
+    raw_names = quote_subject_names(info)
+    rows: list[dict] = []
+    seen_persons: set[str] = set()
+    for idx, uid in enumerate(uids):
+        summary = summaries.get(uid) or {}
+        person_id = str(summary.get("person_id") or "")
+        dedupe = person_id or uid
+        if dedupe in seen_persons:
+            continue
+        seen_persons.add(dedupe)
+        fallback_name = raw_names[idx] if idx < len(raw_names) else ""
+        display_name = str(summary.get("display_name") or fallback_name or uid)
+        rows.append(
+            {
+                "user_id": uid,
+                "person_id": person_id,
+                "pid": str(summary.get("pid") or ""),
+                "display_name": display_name,
+                "avatar_sha": str(summary.get("avatar_sha") or ""),
+            }
+        )
+    return rows
+
+
+def quote_subject_display(info, people: dict | None = None, sep: str = "、") -> str:
+    """返回多人归属展示名（如「AyaNami、牧守」）。"""
+    rows = quote_subjects_list(info, people)
+    names = [str(row.get("display_name") or "").strip() for row in rows if str(row.get("display_name") or "").strip()]
+    return sep.join(names)
 
 def safe_image_name(raw) -> str:
     name = os.path.basename(str(raw or "").strip())

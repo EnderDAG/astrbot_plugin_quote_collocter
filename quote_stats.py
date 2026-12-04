@@ -186,16 +186,22 @@ def _statistics_sync(group_id: str = "", top: int = 20, trend_days: int = 30) ->
             day = int(ts // day_seconds)
             if day in trend:
                 trend[day] += 1
-            uid = str(info.get("subject_user_id") or "").strip()
-            if uid:
+            uids = quote_subject_user_ids(info)
+            if uids:
                 assigned_total += 1
                 group_assigned += 1
-                entry = by_user.setdefault(
-                    uid, {"count": 0, "groups": {}, "last_ts": 0.0}
-                )
-                entry["count"] += 1
-                entry["groups"][gid] = entry["groups"].get(gid, 0) + 1
-                entry["last_ts"] = max(entry["last_ts"], ts)
+                seen_pids = set()
+                for uid in uids:
+                    pid_key = str((people.get(uid) or {}).get("person_id") or "") or uid
+                    if pid_key in seen_pids:
+                        continue
+                    seen_pids.add(pid_key)
+                    entry = by_user.setdefault(
+                        uid, {"count": 0, "groups": {}, "last_ts": 0.0}
+                    )
+                    entry["count"] += 1
+                    entry["groups"][gid] = entry["groups"].get(gid, 0) + 1
+                    entry["last_ts"] = max(entry["last_ts"], ts)
             else:
                 unassigned_total += 1
             submitter = str(info.get("user_id") or "").strip()
@@ -374,11 +380,17 @@ def _monthly_ranking_sync(group_id: str, offset: int = 0, limit: int = 10) -> di
             continue
         total += 1
         info = meta_items.get(name) or {}
-        uid = str(info.get("subject_user_id") or "").strip()
-        if uid:
-            row = by_user.setdefault(uid, {"count": 0, "last_ts": 0.0})
-            row["count"] += 1
-            row["last_ts"] = max(row["last_ts"], ts)
+        uids = quote_subject_user_ids(info)
+        if uids:
+            seen_pids = set()
+            for uid in uids:
+                pid_key = str((people.get(uid) or {}).get("person_id") or "") or uid
+                if pid_key in seen_pids:
+                    continue
+                seen_pids.add(pid_key)
+                row = by_user.setdefault(uid, {"count": 0, "last_ts": 0.0})
+                row["count"] += 1
+                row["last_ts"] = max(row["last_ts"], ts)
         submitter = str(info.get("user_id") or "").strip()
         if submitter:
             row = by_submitter.setdefault(submitter, {"count": 0, "last_ts": 0.0})

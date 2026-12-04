@@ -233,7 +233,7 @@ from quote_weekly_image import (
     render_for_group as weekly_card_for_group,
 )
 from quote_autotag import AUTOTAG
-from quote_core import ADMIN_ONLY, DATA_ROOT, DEFAULT_SETTINGS, IDENTITY_AUTO_SYNC_AVATARS, IDENTITY_AUTO_SYNC_MAX_HOURS, IDENTITY_AUTO_SYNC_MIN_HOURS, IDENTITY_AUTO_SYNC_TICK, IDENTITY_CLUSTER_MIN_SIZE, IDENTITY_MATCH_THRESHOLD, IDENTITY_SYNC_LIMIT, IMAGE_EXTS, META, PLUGIN_DATA_DIR, PLUGIN_NAME, PLUGIN_VERSION, RECALL_MARK_RAW_LIMIT, RECALL_MARK_RE, RECALL_MAX_IMAGES, RECALL_RECENT_AGE, RECALL_RECENT_LIMIT, RECALL_REMIND_HEAD, RECALL_TOOL_NAME, RECALL_TOP_K, SEMANTIC_DEFAULT_MIN_SCORE, SENT_INJECT_MAX, SENT_KEEP, SENT_MAX_AGE, SUBJECT_AUTO_SCORE, SUBJECT_MAX_FILES, SUBJECT_TASKS, UPDATE_ANNOUNCE_DELAY, _ts_from_name, data_root, group_dir, group_ids, list_image_files, load_settings, normalize_settings, safe_group_id, safe_image_name, save_settings
+from quote_core import ADMIN_ONLY, DATA_ROOT, DEFAULT_SETTINGS, IDENTITY_AUTO_SYNC_AVATARS, IDENTITY_AUTO_SYNC_MAX_HOURS, IDENTITY_AUTO_SYNC_MIN_HOURS, IDENTITY_AUTO_SYNC_TICK, IDENTITY_CLUSTER_MIN_SIZE, IDENTITY_MATCH_THRESHOLD, IDENTITY_SYNC_LIMIT, IMAGE_EXTS, META, PLUGIN_DATA_DIR, PLUGIN_NAME, PLUGIN_VERSION, RECALL_MARK_RAW_LIMIT, RECALL_MARK_RE, RECALL_MAX_IMAGES, RECALL_RECENT_AGE, RECALL_RECENT_LIMIT, RECALL_REMIND_HEAD, RECALL_TOOL_NAME, RECALL_TOP_K, SEMANTIC_DEFAULT_MIN_SCORE, SENT_INJECT_MAX, SENT_KEEP, SENT_MAX_AGE, SPEAKER_SPLIT_RE, SUBJECT_AUTO_SCORE, SUBJECT_MAX_FILES, SUBJECT_TASKS, UPDATE_ANNOUNCE_DELAY, _ts_from_name, data_root, group_dir, group_ids, list_image_files, load_settings, normalize_settings, quote_subject_display, quote_subject_names, quote_subject_user_ids, quote_subjects_list, safe_group_id, safe_image_name, save_settings
 from quote_identity import IDENTITY, IDENTITY_AVATAR_TASKS, _clean_ai_name, _clean_speaker_name, clean_speaker_title, fetch_avatar_bytes, load_identity_sync_settings, normalize_avatar, save_identity_sync_settings
 from quote_semantic import SEMANTIC, SEMANTIC_RUNNER, _cosine, caption_quote, embed_text, embedding_signature, resolve_caption_provider_id, resolve_embedding_provider, semantic_status_sync
 from quote_sent import SENT, inject_sent_memory, remember_sent_quote
@@ -1132,7 +1132,9 @@ class Quote_Plugin(Star):
                     "semantic_status": str(sem.get("status") or "pending"),
                     "has_vector": bool(sem.get("vector")),
                     "subject_user_id": str(info.get("subject_user_id") or ""),
+                    "subject_user_ids": quote_subject_user_ids(info),
                     "subject_name": str(info.get("subject_name") or ""),
+                    "subject_names": quote_subject_names(info),
                     "subject_source": str(info.get("subject_source") or ""),
                     "restricted": bool(info.get("restricted")),
                     "rating_source": str(info.get("rating_source") or ""),
@@ -1147,13 +1149,20 @@ class Quote_Plugin(Star):
             item["person_id"] = summary.get("person_id") or ""
             item["display_name"] = summary.get("display_name") or item.get("nickname") or ""
             item["avatar_sha"] = summary.get("avatar_sha") or ""
-            subject = people.get(str(item.get("subject_user_id") or "")) or {}
-            item["subject_person_id"] = subject.get("person_id") or ""
-            item["subject_person_name"] = subject.get("display_name") or ""
-            item["subject_avatar_sha"] = subject.get("avatar_sha") or ""
+            subjects = quote_subjects_list(item, people)
+            primary = subjects[0] if subjects else {}
+            item["subjects"] = subjects
+            item["subject_user_ids"] = [row["user_id"] for row in subjects] or item.get("subject_user_ids") or []
+            item["subject_person_ids"] = [row["person_id"] for row in subjects if row.get("person_id")]
+            item["subject_user_id"] = primary.get("user_id") or str(item.get("subject_user_id") or "")
+            item["subject_person_id"] = primary.get("person_id") or ""
+            item["subject_person_name"] = "、".join(
+                row["display_name"] for row in subjects if row.get("display_name")
+            )
+            item["subject_avatar_sha"] = primary.get("avatar_sha") or ""
             item["subject_display_name"] = item.get("subject_person_name") or ""
             item["subject_review_name"] = clean_speaker_title(item.get("subject_name") or "")
-            item["subject_assigned"] = bool(item.get("subject_user_id"))
+            item["subject_assigned"] = bool(item["subject_user_ids"])
         return records
 
     async def api_quotes_search(self):
@@ -1204,6 +1213,7 @@ class Quote_Plugin(Star):
                     or needle in str(item.get("semantic_text") or "").lower()
                     or needle in str(item.get("nickname") or "").lower()
                     or needle in str(item.get("speaker") or "").lower()
+                    or needle in str(item.get("subject_display_name") or "").lower()
                     or any(needle in str(t).lower() for t in item.get("tags") or [])
                 ]
             else:
@@ -1232,7 +1242,11 @@ class Quote_Plugin(Star):
             except KeyError:
                 return error_response(f"人物不存在：{person_id}", status_code=404)
             uids = {str(user.get("user_id") or "") for user in detail.get("users") or []}
-            records = [item for item in records if item["subject_user_id"] in uids]
+            records = [
+                item
+                for item in records
+                if bool(set(item.get("subject_user_ids") or []) & uids)
+            ]
         if assigned == "1":
             records = [item for item in records if item["subject_assigned"]]
         elif assigned == "0":
@@ -1318,7 +1332,9 @@ class Quote_Plugin(Star):
                     "semantic_status": str(sem.get("status") or "pending"),
                     "has_vector": bool(sem.get("vector")),
                     "subject_user_id": str(info.get("subject_user_id") or ""),
+                    "subject_user_ids": quote_subject_user_ids(info),
                     "subject_name": str(info.get("subject_name") or ""),
+                    "subject_names": quote_subject_names(info),
                     "subject_source": str(info.get("subject_source") or ""),
                     "restricted": bool(info.get("restricted")),
                     "rating_source": str(info.get("rating_source") or ""),
@@ -1336,15 +1352,22 @@ class Quote_Plugin(Star):
                 summary.get("display_name") or item.get("nickname") or ""
             )
             item["avatar_sha"] = summary.get("avatar_sha") or ""
-            subject = people.get(str(item.get("subject_user_id") or "")) or {}
-            item["subject_person_id"] = subject.get("person_id") or ""
-            item["subject_person_name"] = subject.get("display_name") or ""
-            item["subject_avatar_sha"] = subject.get("avatar_sha") or ""
+            subjects = quote_subjects_list(item, people)
+            primary = subjects[0] if subjects else {}
+            item["subjects"] = subjects
+            item["subject_user_ids"] = [row["user_id"] for row in subjects] or item.get("subject_user_ids") or []
+            item["subject_person_ids"] = [row["person_id"] for row in subjects if row.get("person_id")]
+            item["subject_user_id"] = primary.get("user_id") or str(item.get("subject_user_id") or "")
+            item["subject_person_id"] = primary.get("person_id") or ""
+            item["subject_person_name"] = "、".join(
+                row["display_name"] for row in subjects if row.get("display_name")
+            )
+            item["subject_avatar_sha"] = primary.get("avatar_sha") or ""
             item["subject_display_name"] = item.get("subject_person_name") or ""
             item["subject_review_name"] = clean_speaker_title(
                 item.get("subject_name") or ""
             )
-            item["subject_assigned"] = bool(item.get("subject_user_id"))
+            item["subject_assigned"] = bool(item["subject_user_ids"])
 
         person_id = (query.get("person_id") or "").strip()
         subject_uid = (query.get("subject_user_id") or "").strip()
@@ -1357,10 +1380,16 @@ class Quote_Plugin(Star):
             uids = {
                 str(user.get("user_id") or "") for user in detail.get("users") or []
             }
-            records = [item for item in records if item["subject_user_id"] in uids]
+            records = [
+                item
+                for item in records
+                if bool(set(item.get("subject_user_ids") or []) & uids)
+            ]
         elif subject_uid:
             records = [
-                item for item in records if item["subject_user_id"] == subject_uid
+                item
+                for item in records
+                if subject_uid in (item.get("subject_user_ids") or [])
             ]
         if assigned == "1":
             records = [item for item in records if item["subject_assigned"]]
@@ -1886,26 +1915,28 @@ class Quote_Plugin(Star):
                     continue
                 result["scanned"] += 1
                 group_stat["scanned"] += 1
-                uid = str(info.get("subject_user_id") or "").strip()
+                uids = quote_subject_user_ids(info)
                 speaker = str(info.get("subject_name") or "").strip()
-                if not uid and speaker:
+                if not uids and speaker:
                     try:
                         alias = IDENTITY.alias_lookup(speaker, gid) or {}
                     except Exception:
                         alias = {}
                     alias_uid = str(alias.get("user_id") or "").strip()
                     if alias_uid and alias_uid in summaries:
-                        uid = alias_uid
+                        uids = [alias_uid]
                         pref = str(
-                            (summaries.get(uid) or {}).get("display_name") or speaker
+                            (summaries.get(alias_uid) or {}).get("display_name") or speaker
                         )
                         try:
                             META.update(
                                 gid,
                                 name,
                                 {
-                                    "subject_user_id": uid,
+                                    "subject_user_id": alias_uid,
+                                    "subject_user_ids": [alias_uid],
                                     "subject_name": pref[:80],
+                                    "subject_names": [pref[:80]],
                                     "subject_source": "rebind",
                                 },
                             )
@@ -1918,28 +1949,51 @@ class Quote_Plugin(Star):
                     else:
                         result["skipped"] += 1
                         continue
-                if uid:
-                    row = summaries.get(uid) or {}
-                    pref = str(row.get("display_name") or "").strip()
-                    if not pref:
+                if uids:
+                    subjects = quote_subjects_list(
+                        {**info, "subject_user_ids": uids}, summaries
+                    )
+                    new_uids = [row["user_id"] for row in subjects]
+                    new_names = [row["display_name"][:80] for row in subjects if row.get("display_name")]
+                    new_pids = [row["person_id"] for row in subjects if row.get("person_id")]
+                    new_joined = "、".join(new_names)[:120]
+                    if not new_names:
                         result["missing"] += 1
-                    elif pref != speaker:
+                    elif (
+                        new_joined != speaker
+                        or new_names != quote_subject_names(info)
+                        or new_uids != uids
+                    ):
                         try:
-                            META.update(gid, name, {"subject_name": pref[:80]})
+                            META.update(
+                                gid,
+                                name,
+                                {
+                                    "subject_user_id": new_uids[0] if new_uids else "",
+                                    "subject_user_ids": new_uids,
+                                    "subject_name": new_joined,
+                                    "subject_names": new_names,
+                                },
+                            )
                             result["renamed"] += 1
                             group_stat["renamed"] += 1
-                            speaker = pref
+                            speaker = new_joined
                         except Exception as exc:
                             logger.debug(f"[quote] 重填归属失败 {gid}/{name}：{exc}")
-                if not uid or not speaker:
+                else:
+                    continue
+                if not new_uids or not speaker:
                     continue
                 try:
                     if SEMANTIC.set_speaker(
                         gid,
                         name,
                         speaker,
-                        person_id=str((summaries.get(uid) or {}).get("person_id") or ""),
-                        user_id=uid,
+                        person_id=new_pids[0] if new_pids else "",
+                        user_id=new_uids[0],
+                        speakers=new_names,
+                        person_ids=new_pids,
+                        user_ids=new_uids,
                         flush=False,
                     ):
                         result["semantic"] += 1
@@ -2278,8 +2332,12 @@ class Quote_Plugin(Star):
     # ------------------------------------------------------------------ #
     @staticmethod
     def _subject_counts_sync() -> dict:
-        """按语录归属（被拍的群友）统计：{user_id: 语录数}。"""
+        """按语录归属（被拍的群友）统计：{user_id: 语录数}（多人语录每人 +1，同人多号单图去重）。"""
         counts: dict = {}
+        try:
+            people = IDENTITY.summaries()
+        except Exception:
+            people = {}
         for gid in group_ids():
             try:
                 items = META.load(gid)["items"]
@@ -2288,10 +2346,32 @@ class Quote_Plugin(Star):
             for info in items.values():
                 if not isinstance(info, dict):
                     continue
-                uid = str(info.get("subject_user_id") or "").strip()
-                if uid:
+                uids = quote_subject_user_ids(info)
+                if not uids:
+                    continue
+                seen_persons: set[str] = set()
+                for uid in uids:
+                    pid = str((people.get(uid) or {}).get("person_id") or "")
+                    key = pid or uid
+                    if key in seen_persons:
+                        continue
+                    seen_persons.add(key)
                     counts[uid] = counts.get(uid, 0) + 1
         return counts
+
+    @staticmethod
+    def _subject_assigned_count_sync() -> int:
+        """统计已归属语录图片总数（每张图只计 1 次，不因多人归属重复膨胀）。"""
+        total = 0
+        for gid in group_ids():
+            try:
+                items = META.load(gid)["items"]
+            except Exception:
+                continue
+            for info in items.values():
+                if isinstance(info, dict) and quote_subject_user_ids(info):
+                    total += 1
+        return total
 
     @staticmethod
     def _person_quote_counts(counts: dict) -> dict:
@@ -2311,8 +2391,12 @@ class Quote_Plugin(Star):
 
     @staticmethod
     def _person_quotes_sync(user_ids: list) -> list:
-        """收集某人物名下所有语录（跨群）。"""
+        """收集某人物名下所有语录（跨群，含多人归属语录）。"""
         wanted = {str(uid) for uid in user_ids if str(uid)}
+        try:
+            people = IDENTITY.summaries()
+        except Exception:
+            people = {}
         rows: list = []
         for gid in group_ids():
             try:
@@ -2322,16 +2406,21 @@ class Quote_Plugin(Star):
             for name, info in items.items():
                 if not isinstance(info, dict):
                     continue
-                uid = str(info.get("subject_user_id") or "")
-                if uid not in wanted:
+                uids = quote_subject_user_ids(info)
+                if not (set(uids) & wanted):
                     continue
+                subjects = quote_subjects_list(info, people)
+                joined = "、".join(
+                    row["display_name"] for row in subjects if row.get("display_name")
+                )
                 rows.append(
                     {
                         "group_id": gid,
                         "name": name,
                         "ts": info.get("ts") or _ts_from_name(name, 0),
                         "caption": info.get("caption") or "",
-                        "subject_name": info.get("subject_name") or "",
+                        "subject_name": joined or info.get("subject_name") or "",
+                        "subjects": subjects,
                     }
                 )
         rows.sort(key=lambda row: -float(row.get("ts") or 0))
@@ -2552,124 +2641,254 @@ class Quote_Plugin(Star):
             return str(candidates[0].get("user_id") or ""), "only"
         return "", "ambiguous"
 
-    async def _vision_speaker(self, path: Path) -> str:
-        """用视觉模型读出截图里的说话人昵称（复用语义化的 caption 流程）。"""
+    async def _vision_speakers(self, path: Path) -> tuple[str, list[str]]:
+        """用视觉模型读出截图里的说话人昵称列表（复用语义化的 caption 流程）。"""
         provider_id = resolve_caption_provider_id(self.context)
         if not provider_id:
-            return ""
+            return "", []
         try:
             fields = await caption_quote(self.context, provider_id, path)
         except Exception as exc:
             logger.debug(f"[quote] 识别语录说话人失败 {path.name}：{exc}")
-            return ""
-        speaker = str((fields or {}).get("speaker") or "").strip()
-        return speaker[:80]
+            return "", []
+        speaker = str((fields or {}).get("speaker") or "").strip()[:80]
+        raw_speakers = (fields or {}).get("speakers")
+        speakers: list[str] = []
+        if isinstance(raw_speakers, list):
+            for one in raw_speakers:
+                clean = str(one or "").strip()[:80]
+                if clean and clean not in speakers:
+                    speakers.append(clean)
+        if speaker and speaker not in speakers:
+            speakers.insert(0, speaker)
+        return speaker or (speakers[0] if speakers else ""), speakers
+
+    async def _vision_speaker(self, path: Path) -> str:
+        """用视觉模型读出截图里的主要说话人昵称（兼容旧调用）。"""
+        speaker, _speakers = await self._vision_speakers(path)
+        return speaker
+
+    async def _match_one_speaker(self, raw_name: str, gid: str) -> dict:
+        """将单个说话人名称匹配到群成员（先精确匹配原串以保护含逗号的长昵称，再清理头衔/模糊匹配）。"""
+        raw = str(raw_name or "").strip()[:80]
+        if not raw:
+            return {"status": "no_name", "uid": "", "name": "", "raw": "", "source": "", "display_name": "", "person_id": ""}
+        try:
+            raw_blocked = await asyncio.to_thread(IDENTITY.is_blocked, raw)
+        except Exception:
+            raw_blocked = False
+        if raw_blocked:
+            return {"status": "blocked", "uid": "", "name": raw, "raw": raw, "source": "blocked", "display_name": "", "person_id": ""}
+        # 1. 先尝试完整原串的别名精确命中与人物档案精确命中（保护含逗号/长句的真实 QQ 昵称不被拆分截断）
+        raw_alias = await asyncio.to_thread(IDENTITY.alias_lookup, raw, gid)
+        raw_alias_uid = str((raw_alias or {}).get("user_id") or "").strip()
+        if raw_alias_uid:
+            return {
+                "status": "assigned",
+                "uid": raw_alias_uid,
+                "name": raw,
+                "raw": raw,
+                "source": "alias",
+                "display_name": "",
+                "person_id": "",
+            }
+        raw_candidates = await asyncio.to_thread(IDENTITY.match_names, raw, gid, 8)
+        raw_exact = [row for row in (raw_candidates or []) if float(row.get("score") or 0) >= 0.999]
+        if len(raw_exact) == 1:
+            matched = raw_exact[0]
+            return {
+                "status": "assigned",
+                "uid": str(matched.get("user_id") or ""),
+                "name": raw,
+                "raw": raw,
+                "source": "auto",
+                "display_name": str(matched.get("display_name") or ""),
+                "person_id": str(matched.get("person_id") or ""),
+            }
+        cleaned = clean_speaker_title(raw) or _clean_speaker_name(raw) or raw
+        try:
+            clean_blocked = await asyncio.to_thread(IDENTITY.is_blocked, cleaned)
+        except Exception:
+            clean_blocked = False
+        if clean_blocked:
+            return {"status": "blocked", "uid": "", "name": cleaned[:80], "raw": raw, "source": "blocked", "display_name": "", "person_id": ""}
+        alias = await asyncio.to_thread(IDENTITY.alias_lookup, cleaned, gid)
+        alias_uid = str((alias or {}).get("user_id") or "").strip()
+        if alias_uid:
+            return {
+                "status": "assigned",
+                "uid": alias_uid,
+                "name": cleaned[:80],
+                "raw": raw,
+                "source": "alias",
+                "display_name": "",
+                "person_id": "",
+            }
+        candidates = await asyncio.to_thread(IDENTITY.match_names, cleaned, gid, 8)
+        uid, reason = self._pick_subject_match(candidates)
+        if uid:
+            matched = next((row for row in candidates if str(row.get("user_id")) == uid), {})
+            return {
+                "status": "assigned",
+                "uid": uid,
+                "name": cleaned[:80],
+                "raw": raw,
+                "source": "auto",
+                "display_name": str(matched.get("display_name") or ""),
+                "person_id": str(matched.get("person_id") or ""),
+            }
+        return {"status": reason, "uid": "", "name": cleaned[:80], "raw": raw, "source": "", "display_name": "", "person_id": ""}
 
     async def _auto_subject_for(
         self, gid: str, name: str, allow_vision: bool = True
     ) -> str:
-        """给一条语录自动匹配归属人物；返回状态串。"""
+        """给一条语录自动匹配归属人物（支持多人对话截图）；返回状态串。"""
         try:
             info = dict(META.get(gid, name) or {})
         except Exception:
             info = {}
-        if str(info.get("subject_user_id") or "").strip():
+        if quote_subject_user_ids(info):
             return "assigned"
+        raw_speakers: list[str] = []
+        info_names = quote_subject_names(info)
         speaker = str(info.get("subject_name") or "").strip()
         source = str(info.get("subject_source") or "").strip()
-        if not speaker:
+        if len(info_names) > 1:
+            raw_speakers = list(info_names)
+        if not speaker and not raw_speakers:
             try:
                 semantic = await asyncio.to_thread(SEMANTIC.items, gid)
             except Exception:
                 semantic = {}
             entry = (semantic or {}).get(name) or {}
+            entry_speakers = entry.get("speakers")
+            if isinstance(entry_speakers, list):
+                raw_speakers = [str(s or "").strip()[:80] for s in entry_speakers if str(s or "").strip()]
             speaker = str(entry.get("speaker") or "").strip()
-            if speaker:
+            if speaker or raw_speakers:
                 source = "semantic"
-        if not speaker and allow_vision:
+        if not speaker and not raw_speakers and allow_vision:
             path = group_dir(gid) / name
             if path.is_file():
-                speaker = await self._vision_speaker(path)
-                if speaker:
+                speaker, raw_speakers = await self._vision_speakers(path)
+                if speaker or raw_speakers:
                     source = "vision"
-        if not speaker:
+        if not speaker and not raw_speakers:
             return "no_name"
-        raw_speaker = speaker
-        speaker = clean_speaker_title(speaker) or _clean_speaker_name(speaker)
-        if not speaker:
-            speaker = raw_speaker
+
+        results: list[dict] = []
+        if len(raw_speakers) > 1:
+            for item_name in raw_speakers[:6]:
+                results.append(await self._match_one_speaker(item_name, gid))
+        else:
+            single = raw_speakers[0] if raw_speakers else speaker
+            parts = [p.strip() for p in SPEAKER_SPLIT_RE.split(single) if p.strip()]
+            if len(parts) >= 2:
+                # 先检查完整原串是否直接命中真实昵称/别名（保护含逗号的长昵称不被拆分）
+                raw_alias = await asyncio.to_thread(IDENTITY.alias_lookup, single, gid)
+                raw_exact = [
+                    row
+                    for row in (await asyncio.to_thread(IDENTITY.match_names, single, gid, 8) or [])
+                    if float(row.get("score") or 0) >= 0.999
+                ]
+                if str((raw_alias or {}).get("user_id") or "").strip() or len(raw_exact) == 1:
+                    results.append(await self._match_one_speaker(single, gid))
+                else:
+                    sub_results = [await self._match_one_speaker(p, gid) for p in parts[:6]]
+                    if any(r["status"] == "assigned" for r in sub_results):
+                        results = sub_results
+                    else:
+                        results.append(await self._match_one_speaker(single, gid))
+            else:
+                results.append(await self._match_one_speaker(single, gid))
+
         try:
-            raw_blocked = await asyncio.to_thread(IDENTITY.is_blocked, raw_speaker)
-            clean_blocked = await asyncio.to_thread(IDENTITY.is_blocked, speaker)
+            summaries = await asyncio.to_thread(IDENTITY.summaries)
         except Exception:
-            raw_blocked = clean_blocked = False
-        if raw_blocked or clean_blocked:
+            summaries = {}
+        matched_uids: list[str] = []
+        matched_names: list[str] = []
+        matched_canon: list[str] = []
+        matched_pids: list[str] = []
+        seen_persons: set[str] = set()
+        used_sources: set[str] = set()
+        for res in results:
+            if res["status"] != "assigned" or not res["uid"]:
+                continue
+            uid = res["uid"]
+            row = summaries.get(uid) or {}
+            pid = str(row.get("person_id") or res.get("person_id") or "")
+            dedupe = pid or uid
+            if dedupe in seen_persons:
+                continue
+            seen_persons.add(dedupe)
+            matched_uids.append(uid)
+            matched_names.append(res["name"][:80])
+            canon = str(row.get("display_name") or res.get("display_name") or res["name"])
+            matched_canon.append(canon[:80])
+            if pid:
+                matched_pids.append(pid)
+            used_sources.add(res.get("source") or source or "auto")
+
+        raw_joined = "、".join([r["raw"] for r in results if r.get("raw")])[:120]
+        if matched_uids:
+            final_source = "alias" if used_sources == {"alias"} else (source or "auto")
+            await asyncio.to_thread(
+                META.update,
+                gid,
+                name,
+                {
+                    "subject_user_id": matched_uids[0],
+                    "subject_user_ids": matched_uids,
+                    "subject_name": "、".join(matched_names)[:120],
+                    "subject_names": matched_names,
+                    "subject_raw_name": raw_joined,
+                    "subject_source": final_source,
+                },
+            )
+            try:
+                await asyncio.to_thread(
+                    SEMANTIC.set_speaker,
+                    gid,
+                    name,
+                    "、".join(matched_canon)[:120],
+                    person_id=matched_pids[0] if matched_pids else "",
+                    user_id=matched_uids[0],
+                    speakers=matched_canon,
+                    person_ids=matched_pids,
+                    user_ids=matched_uids,
+                )
+            except Exception as exc:
+                logger.debug(f"[quote] 回填语义 speaker 失败 {gid}/{name}：{exc}")
+            return "assigned"
+
+        if results and all(r["status"] == "blocked" for r in results):
             await asyncio.to_thread(
                 META.update,
                 gid,
                 name,
                 {
                     "subject_name": "",
-                    "subject_raw_name": raw_speaker[:80],
+                    "subject_names": [],
+                    "subject_raw_name": raw_joined,
                     "subject_source": "blocked",
                 },
             )
             return "blocked"
-        alias = await asyncio.to_thread(IDENTITY.alias_lookup, speaker, gid)
-        alias_uid = str((alias or {}).get("user_id") or "").strip()
-        if alias_uid:
-            await asyncio.to_thread(
-                META.update,
-                gid,
-                name,
-                {
-                    "subject_user_id": alias_uid,
-                    "subject_name": speaker[:80],
-                    "subject_raw_name": raw_speaker[:80],
-                    "subject_source": "alias",
-                },
-            )
-            try:
-                summary = await asyncio.to_thread(IDENTITY.summaries)
-                row = summary.get(alias_uid) or {}
-                await asyncio.to_thread(
-                    SEMANTIC.set_speaker,
-                    gid,
-                    name,
-                    str(row.get("display_name") or speaker),
-                    person_id=str(row.get("person_id") or ""),
-                    user_id=alias_uid,
-                )
-            except Exception as exc:
-                logger.debug(f"[quote] 别名回填语义 speaker 失败 {gid}/{name}：{exc}")
-            return "assigned"
-        candidates = await asyncio.to_thread(IDENTITY.match_names, speaker, gid, 8)
-        uid, reason = self._pick_subject_match(candidates)
-        patch = {
-            "subject_name": speaker[:80],
-            "subject_raw_name": raw_speaker[:80],
-            "subject_source": source or "auto",
-        }
-        if uid:
-            patch["subject_user_id"] = uid
-        await asyncio.to_thread(META.update, gid, name, patch)
-        if uid:
-            try:
-                matched = next(
-                    (row for row in candidates if str(row.get("user_id")) == uid), {}
-                )
-                canonical = str(matched.get("display_name") or speaker)
-                await asyncio.to_thread(
-                    SEMANTIC.set_speaker,
-                    gid,
-                    name,
-                    canonical,
-                    person_id=str(matched.get("person_id") or ""),
-                    user_id=uid,
-                )
-            except Exception as exc:
-                logger.debug(f"[quote] 回填语义 speaker 失败 {gid}/{name}：{exc}")
-        return "assigned" if uid else reason
+
+        clean_names = [r["name"] for r in results if r.get("name")]
+        await asyncio.to_thread(
+            META.update,
+            gid,
+            name,
+            {
+                "subject_name": "、".join(clean_names)[:120],
+                "subject_names": clean_names,
+                "subject_raw_name": raw_joined,
+                "subject_source": source or "auto",
+            },
+        )
+        return "ambiguous" if any(r["status"] == "ambiguous" for r in results) else "no_match"
 
     def schedule_subject_sync(self, gid: str, name: str) -> None:
         """投稿后异步识别归属人物，不阻塞回复。"""
@@ -2732,6 +2951,37 @@ class Quote_Plugin(Star):
             "person_id": str(detail.get("person_id") or ""),
         }
 
+    def _resolve_subject_targets_sync(self, body: dict) -> list[dict]:
+        """解析手动归属请求里的单人/多人目标，按 person_id 去重。"""
+        raw_pids = body.get("person_ids")
+        raw_uids = body.get("user_ids")
+        specs: list[tuple[str, str]] = []
+        if isinstance(raw_pids, list):
+            for pid in raw_pids:
+                clean = str(pid or "").strip()
+                if clean:
+                    specs.append(("", clean))
+        if isinstance(raw_uids, list):
+            for uid in raw_uids:
+                clean = str(uid or "").strip()
+                if clean:
+                    specs.append((clean, ""))
+        if not specs:
+            uid = str(body.get("user_id") or "").strip()
+            pid = str(body.get("person_id") or "").strip()
+            if uid or pid:
+                specs.append((uid, pid))
+        targets: list[dict] = []
+        seen: set[str] = set()
+        for uid, pid in specs[:12]:
+            row = self._subject_target_sync(uid, pid)
+            dedupe = str(row.get("person_id") or row.get("user_id") or "")
+            if not dedupe or dedupe in seen:
+                continue
+            seen.add(dedupe)
+            targets.append(row)
+        return targets
+
     async def api_quotes_subject(self):
         body = await request.json(default={}) or {}
         try:
@@ -2746,54 +2996,150 @@ class Quote_Plugin(Star):
         except (ValueError, TypeError) as exc:
             return error_response(str(exc), status_code=400)
         clear = bool(body.get("clear"))
+        mode = str(body.get("mode") or "replace").strip().lower()
+        if mode not in ("replace", "add", "remove"):
+            mode = "replace"
+        if (
+            not clear
+            and mode == "replace"
+            and isinstance(body.get("person_ids"), list)
+            and len(body.get("person_ids")) == 0
+            and not body.get("user_ids")
+            and not body.get("person_id")
+            and not body.get("user_id")
+        ):
+            clear = True
         if not names:
             return error_response("没有选择要指定归属的语录", status_code=400)
         names = names[:SUBJECT_MAX_FILES]
-        if clear:
-            target = {"user_id": "", "display_name": "", "person_id": ""}
-        else:
+        targets: list[dict] = []
+        if not clear:
             try:
-                target = await asyncio.to_thread(
-                    self._subject_target_sync,
-                    str(body.get("user_id") or "").strip(),
-                    str(body.get("person_id") or "").strip(),
-                )
+                targets = await asyncio.to_thread(self._resolve_subject_targets_sync, body)
             except KeyError as exc:
                 return error_response(str(exc), status_code=404)
             except ValueError as exc:
                 return error_response(str(exc), status_code=400)
+            if not targets:
+                return error_response("缺少归属目标人物（person_id / person_ids）", status_code=400)
+        try:
+            summaries = await asyncio.to_thread(IDENTITY.summaries)
+        except Exception:
+            summaries = {}
         updated = 0
         for name in names:
             if clear:
-                patch = {"subject_user_id": "", "subject_source": ""}
+                final_targets: list[dict] = []
+            elif mode == "replace":
+                final_targets = list(targets)
             else:
+                try:
+                    existing_info = dict(META.get(gid, name) or {})
+                except Exception:
+                    existing_info = {}
+                existing = quote_subjects_list(existing_info, summaries)
+                if mode == "add":
+                    merged: list[dict] = list(existing)
+                    seen = {
+                        str(row.get("person_id") or row.get("user_id") or "")
+                        for row in merged
+                    }
+                    for row in targets:
+                        key = str(row.get("person_id") or row.get("user_id") or "")
+                        if key and key not in seen:
+                            seen.add(key)
+                            merged.append(row)
+                    final_targets = merged[:12]
+                else:  # remove
+                    drop_keys = {
+                        str(row.get("person_id") or "") for row in targets if row.get("person_id")
+                    } | {
+                        str(row.get("user_id") or "") for row in targets if row.get("user_id")
+                    }
+                    final_targets = [
+                        row
+                        for row in existing
+                        if str(row.get("person_id") or "") not in drop_keys
+                        and str(row.get("user_id") or "") not in drop_keys
+                    ]
+
+            if not final_targets:
                 patch = {
-                    "subject_user_id": target["user_id"],
-                    "subject_name": target["display_name"],
+                    "subject_user_id": "",
+                    "subject_user_ids": [],
+                    "subject_name": "",
+                    "subject_names": [],
+                    "subject_source": "",
+                }
+            else:
+                final_uids = [str(row["user_id"]) for row in final_targets if row.get("user_id")]
+                final_names = [
+                    str(row.get("display_name") or row.get("user_id") or "")[:80]
+                    for row in final_targets
+                ]
+                patch = {
+                    "subject_user_id": final_uids[0] if final_uids else "",
+                    "subject_user_ids": final_uids,
+                    "subject_name": "、".join(final_names)[:120],
+                    "subject_names": final_names,
                     "subject_source": "manual",
                 }
             await asyncio.to_thread(META.update, gid, name, patch)
-            if not clear:
+            if final_targets:
+                final_uids = [str(row["user_id"]) for row in final_targets if row.get("user_id")]
+                final_names = [
+                    str(row.get("display_name") or row.get("user_id") or "")[:80]
+                    for row in final_targets
+                ]
+                final_pids = [
+                    str(row.get("person_id") or "")
+                    for row in final_targets
+                    if row.get("person_id")
+                ]
                 await asyncio.to_thread(
                     SEMANTIC.set_speaker,
                     gid,
                     name,
-                    target["display_name"],
-                    person_id=target["person_id"],
-                    user_id=target["user_id"],
+                    "、".join(final_names)[:120],
+                    person_id=final_pids[0] if final_pids else "",
+                    user_id=final_uids[0] if final_uids else "",
+                    speakers=final_names,
+                    person_ids=final_pids,
+                    user_ids=final_uids,
                 )
             updated += 1
+        target_uids = [str(row["user_id"]) for row in targets if row.get("user_id")]
+        target_pids = [str(row["person_id"]) for row in targets if row.get("person_id")]
+        joined_display = "、".join(
+            str(row.get("display_name") or "") for row in targets if row.get("display_name")
+        )
+        subjects_out = [
+            {
+                "user_id": str(row.get("user_id") or ""),
+                "person_id": str(row.get("person_id") or ""),
+                "pid": str((summaries.get(str(row.get("user_id") or "")) or {}).get("pid") or ""),
+                "display_name": str(row.get("display_name") or ""),
+                "avatar_sha": str(
+                    (summaries.get(str(row.get("user_id") or "")) or {}).get("avatar_sha") or ""
+                ),
+            }
+            for row in targets
+        ]
         logger.info(
-            f"[quote] 手动指定归属 {gid}：{updated} 条 → "
-            f"{target['display_name'] or '清除'}"
+            f"[quote] 手动指定归属 {gid}（{mode}）：{updated} 条 → "
+            f"{joined_display or '清除'}"
         )
         return json_response(
             {
                 "group_id": gid,
                 "updated": updated,
-                "user_id": target["user_id"],
-                "person_id": target["person_id"],
-                "display_name": target["display_name"],
+                "mode": mode,
+                "user_id": target_uids[0] if target_uids else "",
+                "person_id": target_pids[0] if target_pids else "",
+                "display_name": joined_display,
+                "user_ids": target_uids,
+                "person_ids": target_pids,
+                "subjects": subjects_out,
             }
         )
 
@@ -2884,7 +3230,7 @@ class Quote_Plugin(Star):
                         info = dict(META.get(target_gid, name) or {})
                     except Exception:
                         info = {}
-                    if str(info.get("subject_user_id") or "").strip():
+                    if quote_subject_user_ids(info):
                         counts["skipped"] += 1
                         continue
                 counts["scanned"] += 1
@@ -2917,7 +3263,7 @@ class Quote_Plugin(Star):
             for name, info in items.items():
                 if not isinstance(info, dict):
                     continue
-                if str(info.get("subject_user_id") or "").strip():
+                if quote_subject_user_ids(info):
                     continue
                 speaker = str(info.get("subject_name") or "").strip()
                 if not speaker:
@@ -2957,7 +3303,7 @@ class Quote_Plugin(Star):
             for name, info in items.items():
                 if not isinstance(info, dict):
                     continue
-                if str(info.get("subject_user_id") or "").strip():
+                if quote_subject_user_ids(info):
                     continue
                 if IDENTITY.name_key(str(info.get("subject_name") or "")) != needle:
                     continue
@@ -2966,7 +3312,9 @@ class Quote_Plugin(Star):
                     name,
                     {
                         "subject_user_id": target["user_id"],
+                        "subject_user_ids": [target["user_id"]],
                         "subject_name": subject_name,
+                        "subject_names": [subject_name],
                         "subject_source": "manual",
                     },
                 )
@@ -3197,7 +3545,9 @@ class Quote_Plugin(Star):
                     quote_name,
                     {
                         "subject_user_id": "",
+                        "subject_user_ids": [],
                         "subject_name": "",
+                        "subject_names": [],
                         "subject_raw_name": speaker[:80],
                         "subject_source": "review",
                     },
@@ -3275,16 +3625,19 @@ class Quote_Plugin(Star):
             for name, info in items.items():
                 if not isinstance(info, dict):
                     continue
-                uid = str(info.get("subject_user_id") or "").strip()
-                if not uid:
+                uids = quote_subject_user_ids(info)
+                if not uids:
                     continue
                 entry = semantic.get(name)
                 if not isinstance(entry, dict) or entry.get("status") != "done":
                     skipped += 1
                     continue
                 scanned += 1
-                row = summaries.get(uid) or {}
-                speaker = str(row.get("display_name") or "").strip()
+                subjects = quote_subjects_list(info, summaries)
+                names_out = [row["display_name"] for row in subjects if row.get("display_name")]
+                pids_out = [row["person_id"] for row in subjects if row.get("person_id")]
+                uids_out = [row["user_id"] for row in subjects if row.get("user_id")]
+                speaker = "、".join(names_out)[:120]
                 if not speaker:
                     skipped += 1
                     continue
@@ -3292,8 +3645,11 @@ class Quote_Plugin(Star):
                     gid,
                     name,
                     speaker,
-                    person_id=str(row.get("person_id") or ""),
-                    user_id=uid,
+                    person_id=pids_out[0] if pids_out else "",
+                    user_id=uids_out[0] if uids_out else "",
+                    speakers=names_out,
+                    person_ids=pids_out,
+                    user_ids=uids_out,
                     flush=False,
                 ):
                     touched += 1
@@ -3615,8 +3971,9 @@ class Quote_Plugin(Star):
         try:
             payload = await asyncio.to_thread(IDENTITY.overview)
             counts = await asyncio.to_thread(self._subject_counts_sync)
+            assigned_total = await asyncio.to_thread(self._subject_assigned_count_sync)
             payload["quote_users"] = len(counts)
-            payload["assigned_quotes"] = sum(counts.values())
+            payload["assigned_quotes"] = assigned_total
         except Exception as exc:
             logger.error(f"[quote] identity overview 失败：{exc}", exc_info=True)
             return error_response(f"读取人物档案失败：{exc}", status_code=500)
@@ -3672,6 +4029,7 @@ class Quote_Plugin(Star):
             payload["quotes"] = await asyncio.to_thread(
                 self._person_quotes_sync, user_ids
             )
+            payload["quote_count"] = len(payload["quotes"])
         except Exception as exc:
             logger.debug(f"[quote] 读取人物语录失败：{exc}")
         return json_response(payload)

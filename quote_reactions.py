@@ -30,7 +30,7 @@ import time
 from astrbot.api import logger
 
 import quote_db
-from quote_core import META
+from quote_core import META, quote_subject_user_ids
 from quote_identity import IDENTITY, _clean_ai_name
 from quote_semantic import SEMANTIC
 
@@ -264,15 +264,24 @@ def _meta_caches(gids) -> tuple:
     return meta_cache, sem_cache
 
 
-def _quote_author(gid: str, name: str, meta_cache: dict, sem_cache: dict) -> tuple:
-    """返回 (作者 user_id, 语录内容片段)。"""
+def _quote_authors(gid: str, name: str, meta_cache: dict, sem_cache: dict) -> tuple:
+    """返回 (作者 user_id 列表, 语录内容片段)。"""
     info = (meta_cache.get(gid) or {}).get(name) or {}
     sem = (sem_cache.get(gid) or {}).get(name) or {}
     caption = str(sem.get("caption") or info.get("caption") or "").strip()
-    author_uid = str(
-        info.get("subject_user_id") or sem.get("user_id") or ""
-    ).strip()
-    return author_uid, caption
+    uids = quote_subject_user_ids(info)
+    if not uids:
+        sem_uids = sem.get("user_ids") if isinstance(sem.get("user_ids"), list) else []
+        uids = [str(u).strip() for u in sem_uids if str(u).strip()]
+        if not uids and sem.get("user_id"):
+            uids = [str(sem.get("user_id")).strip()]
+    return uids, caption
+
+
+def _quote_author(gid: str, name: str, meta_cache: dict, sem_cache: dict) -> tuple:
+    """返回 (主作者 user_id, 语录内容片段)。"""
+    uids, caption = _quote_authors(gid, name, meta_cache, sem_cache)
+    return (uids[0] if uids else ""), caption
 
 
 def _fetch_reactions(group_id: str = "", start=None, end=None) -> list:
@@ -654,8 +663,13 @@ def _aggregate(
             }
         )
     for (gid, name), count in by_quote.items():
-        author_uid, _caption = _quote_author(gid, name, meta_cache, sem_cache)
-        if author_uid:
+        author_uids, _caption = _quote_authors(gid, name, meta_cache, sem_cache)
+        seen_pids = set()
+        for author_uid in author_uids:
+            pid_key = str((summaries.get(author_uid) or {}).get("person_id") or "") or author_uid
+            if pid_key in seen_pids:
+                continue
+            seen_pids.add(pid_key)
             author_counts[author_uid] = author_counts.get(author_uid, 0) + count
 
     # 获赞最多人物：按「语录归属人物」聚合，同一人的多个 QQ 号合并
