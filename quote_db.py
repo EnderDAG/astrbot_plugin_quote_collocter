@@ -1415,7 +1415,7 @@ ALIAS_CANDIDATE_MIN_CONFIDENCE = 0.8
 
 
 def load_alias_candidates(group_id: str = "", status: str = "pending", limit: int = 200) -> list:
-    """读取俗名候选：按群与状态过滤，按置信度、时间排序。"""
+    """读取俗名候选：按群与状态过滤，按置信度、时间排序；pending 自动排除已被忽略的历史项。"""
     conn = _connect()
     gid = str(group_id or "").strip()
     state = str(status or "pending").strip() or "pending"
@@ -1425,10 +1425,19 @@ def load_alias_candidates(group_id: str = "", status: str = "pending", limit: in
         "AND occurrences >= ? AND confidence >= ?"
     )
     args = [state, ALIAS_CANDIDATE_MIN_OCCURRENCES, ALIAS_CANDIDATE_MIN_CONFIDENCE]
+    if state == "pending":
+        sql += (
+            " AND NOT EXISTS ("
+            "SELECT 1 FROM alias_candidate r "
+            "WHERE r.group_id = alias_candidate.group_id "
+            "AND r.alias_key = alias_candidate.alias_key "
+            "AND r.target_user_id = alias_candidate.target_user_id "
+            "AND r.status = 'rejected')"
+        )
     if gid:
         sql += " AND group_id = ?"
         args.append(gid)
-    sql += " ORDER BY confidence DESC, updated_at DESC LIMIT ?"
+    sql += " ORDER BY confidence DESC, occurrences DESC, updated_at DESC LIMIT ?"
     args.append(size)
     with _lock:
         rows = conn.execute(sql, tuple(args)).fetchall()
@@ -1444,6 +1453,15 @@ def count_alias_candidates(group_id: str = "", status: str = "pending") -> int:
         "AND occurrences >= ? AND confidence >= ?"
     )
     args = [state, ALIAS_CANDIDATE_MIN_OCCURRENCES, ALIAS_CANDIDATE_MIN_CONFIDENCE]
+    if state == "pending":
+        sql += (
+            " AND NOT EXISTS ("
+            "SELECT 1 FROM alias_candidate r "
+            "WHERE r.group_id = alias_candidate.group_id "
+            "AND r.alias_key = alias_candidate.alias_key "
+            "AND r.target_user_id = alias_candidate.target_user_id "
+            "AND r.status = 'rejected')"
+        )
     if gid:
         sql += " AND group_id = ?"
         args.append(gid)
@@ -1514,6 +1532,13 @@ def add_alias_candidate(
     if occ < ALIAS_CANDIDATE_MIN_OCCURRENCES or value < ALIAS_CANDIDATE_MIN_CONFIDENCE:
         return 0
     with _lock:
+        rejected = conn.execute(
+            "SELECT id FROM alias_candidate "
+            "WHERE group_id = ? AND alias_key = ? AND target_user_id = ? AND status = 'rejected' LIMIT 1",
+            (gid, key, uid),
+        ).fetchone()
+        if rejected:
+            return 0
         row = conn.execute(
             "SELECT id, confidence, occurrences FROM alias_candidate "
             "WHERE group_id = ? AND alias_key = ? AND target_user_id = ? AND status = 'pending'",

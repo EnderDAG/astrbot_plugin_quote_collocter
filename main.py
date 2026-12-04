@@ -292,6 +292,22 @@ def _alias_learn_text(message_obj) -> str:
     return " ".join(" ".join(parts).split()).strip()
 
 
+def _alias_learn_mentions(message_obj) -> list:
+    """提取消息里 @ 提及的 QQ 号（仅作为指代上下文锚点，不把 @ 名字当俗名）。"""
+    uids = []
+    try:
+        for comp in list(getattr(message_obj, "message", []) or []):
+            if isinstance(comp, At):
+                qq = str(getattr(comp, "qq", "") or "").strip()
+                if qq and qq.isdigit() and qq not in uids:
+                    uids.append(qq)
+                    if len(uids) >= 2:
+                        break
+    except Exception:
+        return []
+    return uids
+
+
 def _chat_pool(group_id: str) -> list:
     """群命令取图池：默认只含非限制级，本群开启后为全部。"""
     if _allow_restricted(group_id):
@@ -4904,8 +4920,15 @@ class Quote_Plugin(Star):
             IDENTITY.touch(user_id, names, group_id, card=group_card)
             self.schedule_avatar_sync(user_id)
             try:
-                alias_text = _alias_learn_text(message_obj) or msg
-                quote_alias_learn.record_message(group_id, user_id, names[0] if names else identity_nick, alias_text)
+                alias_text = _alias_learn_text(message_obj)
+                if alias_text:
+                    quote_alias_learn.record_message(
+                        group_id,
+                        user_id,
+                        names[0] if names else identity_nick,
+                        alias_text,
+                        mention_uids=_alias_learn_mentions(message_obj),
+                    )
             except Exception:
                 pass
         except Exception as exc:

@@ -2047,7 +2047,7 @@ class IdentityStore:
         occurrences: int = 0,
         evidence_user: str = "",
     ) -> int:
-        """把一条「俗名 → QQ」写入待确认队列；已确认指向同一人则跳过。"""
+        """把一条「俗名 → QQ」写入待确认队列；已拉黑或同群已确认归属（无论指向谁）则跳过。"""
         text = str(alias or "").strip().strip("“”\"' ")
         uid = str(user_id or "").strip()
         if not text or not uid:
@@ -2055,14 +2055,22 @@ class IdentityStore:
         key = self.name_key(text)
         if not key:
             return 0
-        try:
-            existing = self.alias_lookup(text, group_id) or {}
-        except Exception:
-            existing = {}
-        if str(existing.get("user_id") or "") == uid:
+        if self.is_blocked(text):
             return 0
+        gid = str(group_id or "").strip()
         with self._lock:
             state = self._load_locked()
+            aliases = state.get("aliases") or {}
+            exact = aliases.get(key)
+            if isinstance(exact, dict) and exact.get("confirmed", True):
+                src = str(exact.get("source") or "").strip()
+                egid = str(exact.get("group_id") or "").strip()
+                owner = str(exact.get("user_id") or "").strip()
+                # 已确认指向同一人，或同群/全局已明确归属他人（manual/learned/merge）时不再重复/错配推荐
+                if owner == uid:
+                    return 0
+                if src in ("manual", "learned", "merge") and (not gid or not egid or egid == gid):
+                    return 0
             user = state["users"].get(uid)
             person_id = ""
             person = {}
@@ -2076,7 +2084,7 @@ class IdentityStore:
             display_name = self._display_name_locked(state, user) if isinstance(user, dict) else ""
         try:
             return quote_db.add_alias_candidate(
-                str(group_id or "").strip(),
+                gid,
                 key,
                 text,
                 person_key(person_id) if person_id else "",
