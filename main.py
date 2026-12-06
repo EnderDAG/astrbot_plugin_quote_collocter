@@ -192,6 +192,7 @@ import quote_insights
 import quote_rating
 import quote_collab
 import quote_reactions
+import quote_temp_pool
 from quote_annual_image import render_report as render_annual_report
 from quote_identity import *  # noqa: F401,F403
 from quote_identity import warm_avatar_thumbs_sync
@@ -407,6 +408,7 @@ class Quote_Plugin(Star):
             self._auto_semantic_task = asyncio.create_task(self._auto_semantic_loop())
             self._thumb_warm_task = asyncio.create_task(self._thumb_warm_loop())
             self._avatar_warm_task = asyncio.create_task(self._avatar_warm_loop())
+            self._temp_pool_task = asyncio.create_task(self._temp_pool_loop())
         except Exception as exc:
             logger.warning(f"[quote] 启动自动语义化任务失败：{exc}")
 
@@ -459,6 +461,10 @@ class Quote_Plugin(Star):
         avatar_task = getattr(self, "_avatar_warm_task", None)
         if avatar_task is not None and not avatar_task.done():
             avatar_task.cancel()
+        temp_pool_task = getattr(self, "_temp_pool_task", None)
+        if temp_pool_task is not None and not temp_pool_task.done():
+            temp_pool_task.cancel()
+            logger.info("[quote] 插件卸载，已停止小时临时语录池任务")
         try:
             await quote_collab.stop()
         except Exception:
@@ -645,6 +651,18 @@ class Quote_Plugin(Star):
             self.api_collab_base,
             ["GET", "POST"],
             "协作维护：协作页外网地址查看 / 保存",
+        )
+        route(
+            "temp_pool",
+            self.api_temp_pool,
+            ["GET"],
+            "按小时活跃权重临时语录池：实时状态、活跃权重与池内语录预览",
+        )
+        route(
+            "temp_pool/refresh",
+            self.api_temp_pool_refresh,
+            ["POST"],
+            "按小时活跃权重临时语录池：手动立即刷新",
         )
         logger.info(f"[quote] 已注册 {len(registered)} 个 Web API 路由（/{PLUGIN_NAME}/*）")
 
@@ -2145,6 +2163,9 @@ class Quote_Plugin(Star):
                     "auto_semantic_hours": int(settings.get("auto_semantic_hours", 24)),
                     "auto_rating": bool(settings.get("auto_rating", True)),
                     "allow_restricted": bool(settings.get("allow_restricted", False)),
+                    "temp_pool_enabled": bool(settings.get("temp_pool_enabled", True)),
+                    "temp_pool_size": int(settings.get("temp_pool_size", 30)),
+                    "temp_pool_active_ratio": float(settings.get("temp_pool_active_ratio", 0.8)),
                     "admins": self.admins,
                 }
             )
@@ -2188,8 +2209,64 @@ class Quote_Plugin(Star):
                 "alias_learn_every": int(saved.get("alias_learn_every", 40)),
                 "auto_rating": bool(saved.get("auto_rating", True)),
                 "allow_restricted": bool(saved.get("allow_restricted", False)),
+                "temp_pool_enabled": bool(saved.get("temp_pool_enabled", True)),
+                "temp_pool_size": int(saved.get("temp_pool_size", 30)),
+                "temp_pool_active_ratio": float(saved.get("temp_pool_active_ratio", 0.8)),
             }
         )
+
+    # ------------------------------------------------------------------ #
+    # 按小时活跃权重临时语录池（v3.6.0）
+    # ------------------------------------------------------------------ #
+    async def _temp_pool_loop(self) -> None:
+        """每 5 分钟及整点巡检各群小时发言活跃度，保持临时语录池最新。"""
+        await asyncio.sleep(20)
+        while True:
+            try:
+                now = time.time()
+                for gid in group_ids():
+                    try:
+                        settings = load_settings(gid)
+                        if not bool(settings.get("temp_pool_enabled", True)):
+                            continue
+                        await asyncio.to_thread(quote_temp_pool.get_pool_sync, gid, now=now)
+                    except Exception as exc:
+                        logger.debug(f"[quote] 刷新群 {gid} 临时语录池失败：{exc}")
+            except asyncio.CancelledError:
+                return
+            except Exception as exc:
+                logger.debug(f"[quote] 临时语录池定时巡检异常：{exc}")
+            # 距下个整点或 5 分钟取较小值，确保整点及时切换小时区间
+            now = time.time()
+            to_next_hour = 3600.0 - (now % 3600.0) + 2.0
+            await asyncio.sleep(max(15.0, min(300.0, to_next_hour)))
+
+    async def api_temp_pool(self):
+        try:
+            gid = safe_group_id(request.query.get("group_id", ""))
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        try:
+            payload = await asyncio.to_thread(quote_temp_pool.get_pool_sync, gid)
+        except Exception as exc:
+            logger.error(f"[quote] 读取临时语录池失败：{exc}", exc_info=True)
+            return error_response(f"读取临时语录池失败：{exc}", status_code=500)
+        return json_response(payload)
+
+    async def api_temp_pool_refresh(self):
+        body = await request.json(default={}) or {}
+        try:
+            gid = safe_group_id(body.get("group_id") or request.query.get("group_id", ""))
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        try:
+            payload = await asyncio.to_thread(
+                quote_temp_pool.build_pool_sync, gid, persist=True
+            )
+        except Exception as exc:
+            logger.error(f"[quote] 刷新临时语录池失败：{exc}", exc_info=True)
+            return error_response(f"刷新临时语录池失败：{exc}", status_code=500)
+        return json_response(payload)
 
     # ------------------------------------------------------------------ #
     # 语义化（V2）
@@ -5278,6 +5355,16 @@ class Quote_Plugin(Star):
             IDENTITY.touch(user_id, names, group_id, card=group_card)
             self.schedule_avatar_sync(user_id)
             try:
+                is_notice = isinstance(raw_message, dict) and (
+                    str(raw_message.get("post_type") or "") == "notice"
+                    or bool(raw_message.get("notice_type"))
+                )
+                bot_self = str((raw_message.get("self_id") if isinstance(raw_message, dict) else "") or "")
+                if not is_notice and user_id and user_id != bot_self:
+                    quote_temp_pool.record_message(group_id, user_id)
+            except Exception:
+                pass
+            try:
                 alias_text = _alias_learn_text(message_obj)
                 if alias_text:
                     quote_alias_learn.record_message(
@@ -5366,9 +5453,12 @@ class Quote_Plugin(Star):
             )
 
         elif msg in ("/语录", "语录"):
-            pool = await asyncio.to_thread(_chat_pool, group_id)
-            if pool:
-                picked = random.choice(pool)
+            recent = {str(r.get("name") or r.get("id") or "") for r in (SENT.recent([group_id], limit=8, max_age=3600) if hasattr(SENT, "recent") else []) if isinstance(r, dict)}
+            picked_list = await asyncio.to_thread(
+                quote_temp_pool.pick_quotes_sync, group_id, 1, exclude=recent
+            )
+            if picked_list:
+                picked = picked_list[0]
                 remember_sent_quote(event, group_id, picked)
                 if not await self._send_quote_image(
                     event, group_id, str(group_dir(group_id) / picked), picked
@@ -5506,8 +5596,11 @@ class Quote_Plugin(Star):
                 count = int(digits) if digits else 1
             except ValueError:
                 count = 1
-            pool = await asyncio.to_thread(_chat_pool, group_id)
-            names = random.sample(pool, min(count, len(pool))) if pool else []
+            count = max(1, min(3, count))
+            recent = {str(r.get("name") or r.get("id") or "") for r in (SENT.recent([group_id], limit=8, max_age=3600) if hasattr(SENT, "recent") else []) if isinstance(r, dict)}
+            names = await asyncio.to_thread(
+                quote_temp_pool.pick_quotes_sync, group_id, count, exclude=recent
+            )
             if not names:
                 yield event.plain_result(
                     "⭐本群还没有群友语录哦~\n请发送「语录投稿+图片」进行添加！"
@@ -5722,8 +5815,14 @@ class Quote_Plugin(Star):
                     save_settings(group_id, settings)
                     if str(target_id) == str(bot_id):
                         if random.random() < float(settings.get("poke_prob", 0.85)):
-                            selected_image_path = self.random_image_from_folder(
-                                str(group_folder_path)
+                            recent = {str(r.get("name") or r.get("id") or "") for r in (SENT.recent([group_id], limit=8, max_age=3600) if hasattr(SENT, "recent") else []) if isinstance(r, dict)}
+                            picked_list = await asyncio.to_thread(
+                                quote_temp_pool.pick_quotes_sync, group_id, 1, exclude=recent
+                            )
+                            selected_image_path = (
+                                str(group_folder_path / picked_list[0])
+                                if picked_list
+                                else self.random_image_from_folder(str(group_folder_path))
                             )
                             if not selected_image_path:
                                 return

@@ -327,6 +327,21 @@ def _create_schema(conn: sqlite3.Connection) -> None:
         );
         CREATE INDEX IF NOT EXISTS idx_quote_comment_file ON quote_comment(group_id, filename);
         CREATE INDEX IF NOT EXISTS idx_quote_comment_time ON quote_comment(created_at);
+        CREATE TABLE IF NOT EXISTS hourly_activity (
+            group_id TEXT NOT NULL,
+            hour_bucket INTEGER NOT NULL,
+            user_id TEXT NOT NULL,
+            msg_count INTEGER NOT NULL DEFAULT 0,
+            last_ts REAL NOT NULL DEFAULT 0,
+            PRIMARY KEY (group_id, hour_bucket, user_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_hourly_activity_bucket ON hourly_activity(group_id, hour_bucket);
+        CREATE TABLE IF NOT EXISTS temp_quote_pool (
+            group_id TEXT PRIMARY KEY,
+            hour_bucket INTEGER NOT NULL DEFAULT 0,
+            built_at REAL NOT NULL DEFAULT 0,
+            data TEXT NOT NULL DEFAULT '{}'
+        );
         """
     )
     conn.commit()
@@ -1602,3 +1617,116 @@ def set_alias_candidate_status(candidate_id: int, status: str) -> bool:
         )
         conn.commit()
     return bool(cur.rowcount)
+
+
+# ------------------------------------------------------------------ #
+# 按小时发言统计与临时语录池（v3.6.0）
+# ------------------------------------------------------------------ #
+
+_HOURLY_PRUNE_LAST: dict[str, int] = {}
+
+
+def record_hourly_activity(
+    group_id: str,
+    user_id: str,
+    ts: float | None = None,
+    delta: int = 1,
+    keep_hours: int = 48,
+) -> int:
+    """累加某人在某群当前小时区间的发言次数，并定期清理过期桶。"""
+    gid = str(group_id or "").strip()
+    uid = str(user_id or "").strip()
+    if not gid or not uid:
+        return 0
+    step = max(1, int(delta or 1))
+    now = float(ts) if ts is not None else time.time()
+    bucket = int(now // 3600)
+    conn = _connect()
+    with _lock:
+        conn.execute(
+            "INSERT INTO hourly_activity(group_id, hour_bucket, user_id, msg_count, last_ts) "
+            "VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(group_id, hour_bucket, user_id) DO UPDATE SET "
+            "msg_count = msg_count + excluded.msg_count, "
+            "last_ts = MAX(last_ts, excluded.last_ts)",
+            (gid, bucket, uid, step, now),
+        )
+        if _HOURLY_PRUNE_LAST.get(gid) != bucket:
+            cutoff = bucket - max(2, int(keep_hours or 48))
+            conn.execute(
+                "DELETE FROM hourly_activity WHERE group_id = ? AND hour_bucket < ?",
+                (gid, cutoff),
+            )
+            _HOURLY_PRUNE_LAST[gid] = bucket
+        conn.commit()
+    return bucket
+
+
+def load_hourly_activity(group_id: str, hour_bucket: int) -> list[dict]:
+    """读取某群指定小时区间的每人发言次数（降序）。"""
+    gid = str(group_id or "").strip()
+    if not gid:
+        return []
+    conn = _connect()
+    with _lock:
+        rows = conn.execute(
+            "SELECT user_id, msg_count, last_ts FROM hourly_activity "
+            "WHERE group_id = ? AND hour_bucket = ? AND msg_count > 0 "
+            "ORDER BY msg_count DESC, last_ts DESC",
+            (gid, int(hour_bucket)),
+        ).fetchall()
+    return [
+        {
+            "user_id": str(row["user_id"] or ""),
+            "msg_count": int(row["msg_count"] or 0),
+            "last_ts": float(row["last_ts"] or 0.0),
+        }
+        for row in rows
+        if str(row["user_id"] or "")
+    ]
+
+
+def load_temp_pool(group_id: str) -> dict | None:
+    """读取某群持久化的临时语录池快照。"""
+    gid = str(group_id or "").strip()
+    if not gid:
+        return None
+    conn = _connect()
+    with _lock:
+        row = conn.execute(
+            "SELECT hour_bucket, built_at, data FROM temp_quote_pool WHERE group_id = ?",
+            (gid,),
+        ).fetchone()
+    if not row:
+        return None
+    try:
+        parsed = json.loads(str(row["data"] or "{}"))
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+    parsed.setdefault("hour_bucket", int(row["hour_bucket"] or 0))
+    parsed.setdefault("built_at", float(row["built_at"] or 0.0))
+    return parsed
+
+
+def save_temp_pool(
+    group_id: str, hour_bucket: int, built_at: float, payload: dict
+) -> None:
+    """持久化某群的临时语录池快照。"""
+    gid = str(group_id or "").strip()
+    if not gid:
+        return
+    raw = json.dumps(payload or {}, ensure_ascii=False)
+    conn = _connect()
+    with _lock:
+        conn.execute(
+            "INSERT INTO temp_quote_pool(group_id, hour_bucket, built_at, data) "
+            "VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(group_id) DO UPDATE SET "
+            "hour_bucket = excluded.hour_bucket, "
+            "built_at = excluded.built_at, "
+            "data = excluded.data",
+            (gid, int(hour_bucket), float(built_at), raw),
+        )
+        conn.commit()

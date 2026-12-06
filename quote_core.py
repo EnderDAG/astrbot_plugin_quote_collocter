@@ -133,7 +133,7 @@ from quote_core import *  # noqa: F401,F403
 
 PLUGIN_NAME = "quote_collocter"
 
-PLUGIN_VERSION = "3.5.0"
+PLUGIN_VERSION = "3.6.0"
 
 # v3.0.1 起插件自身数据（含语录图片、缩略图）统一放在 plugin_data/quote_collocter/ 下
 PLUGIN_DATA_DIR = Path("data") / "plugin_data" / PLUGIN_NAME
@@ -327,6 +327,9 @@ DEFAULT_SETTINGS = {
     "auto_semantic_hours": 24,
     "auto_rating": True,
     "allow_restricted": False,
+    "temp_pool_enabled": True,
+    "temp_pool_size": 30,
+    "temp_pool_active_ratio": 0.8,
 }
 
 ADMIN_ONLY = 1
@@ -618,6 +621,25 @@ def normalize_settings(patch: dict, current: dict) -> dict:
         if isinstance(value, str):
             value = value.strip().lower() in ("1", "true", "yes", "on", "是")
         result["allow_restricted"] = bool(value)
+    if "temp_pool_enabled" in patch:
+        value = patch["temp_pool_enabled"]
+        if isinstance(value, str):
+            value = value.strip().lower() in ("1", "true", "yes", "on", "是")
+        result["temp_pool_enabled"] = bool(value)
+    if "temp_pool_size" in patch:
+        try:
+            size = int(float(patch["temp_pool_size"]))
+        except (TypeError, ValueError):
+            raise ValueError("临时语录池容量必须是数字")
+        result["temp_pool_size"] = max(5, min(200, size))
+    if "temp_pool_active_ratio" in patch:
+        try:
+            ratio = float(patch["temp_pool_active_ratio"])
+        except (TypeError, ValueError):
+            raise ValueError("活跃人物占比必须是数字")
+        if ratio > 1.0:
+            ratio = ratio / 100.0
+        result["temp_pool_active_ratio"] = round(max(0.0, min(1.0, ratio)), 2)
     return result
 
 

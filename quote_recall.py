@@ -128,6 +128,7 @@ except Exception:  # pragma: no cover - Pillow 缺失时退化为原图
     PILImage = None
 
 from quote_core import *  # noqa: F401,F403
+import quote_temp_pool
 from quote_identity import IDENTITY, IdentityStore, _clean_ai_name, _clean_speaker_name
 from quote_core import META, group_dir, safe_image_name
 from quote_semantic import SEMANTIC, _cosine
@@ -211,6 +212,12 @@ def recall_candidates_sync(
         )
         return name or _clean_speaker_name(speaker) or "群友", pid
 
+    try:
+        active_weights = quote_temp_pool.active_person_weights_sync(gid)
+    except Exception:
+        active_weights = {}
+    boost_cap = float(getattr(quote_temp_pool, "AI_SOFT_BOOST_MAX", 0.06))
+
     for raw_name, entry in items.items():
         if not isinstance(entry, dict) or str(entry.get("status") or "") != "done":
             continue
@@ -235,6 +242,15 @@ def recall_candidates_sync(
         info = meta_items.get(name) or {}
         subject_uids = quote_subject_user_ids(info)
         subject_uid = subject_uids[0] if subject_uids else ""
+        if active_weights and subject_uids:
+            max_w = 0.0
+            for suid in subject_uids:
+                spid = str((summaries.get(suid) or {}).get("person_id") or suid)
+                w = float(active_weights.get(spid, 0.0))
+                if w > max_w:
+                    max_w = w
+            if max_w > 0:
+                score += min(boost_cap, max_w * boost_cap)
         if len(subject_uids) > 1:
             who_parts = []
             seen_who = set()
