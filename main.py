@@ -5360,7 +5360,12 @@ class Quote_Plugin(Star):
                     or bool(raw_message.get("notice_type"))
                 )
                 bot_self = str((raw_message.get("self_id") if isinstance(raw_message, dict) else "") or "")
-                if not is_notice and user_id and user_id != bot_self:
+                if (
+                    not is_notice
+                    and user_id
+                    and user_id != bot_self
+                    and not quote_temp_pool.is_command_message(msg)
+                ):
                     quote_temp_pool.record_message(group_id, user_id)
             except Exception:
                 pass
