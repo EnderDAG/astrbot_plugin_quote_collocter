@@ -235,7 +235,7 @@ from quote_weekly_image import (
 )
 from quote_autotag import AUTOTAG
 from quote_core import ADMIN_ONLY, DATA_ROOT, DEFAULT_SETTINGS, IDENTITY_AUTO_SYNC_AVATARS, IDENTITY_AUTO_SYNC_MAX_HOURS, IDENTITY_AUTO_SYNC_MIN_HOURS, IDENTITY_AUTO_SYNC_TICK, IDENTITY_CLUSTER_MIN_SIZE, IDENTITY_MATCH_THRESHOLD, IDENTITY_SYNC_LIMIT, IMAGE_EXTS, META, PLUGIN_DATA_DIR, PLUGIN_NAME, PLUGIN_VERSION, RECALL_MARK_RAW_LIMIT, RECALL_MARK_RE, RECALL_MAX_IMAGES, RECALL_RECENT_AGE, RECALL_RECENT_LIMIT, RECALL_REMIND_HEAD, RECALL_TOOL_NAME, RECALL_TOP_K, SEMANTIC_DEFAULT_MIN_SCORE, SENT_INJECT_MAX, SENT_KEEP, SENT_MAX_AGE, SPEAKER_SPLIT_RE, SUBJECT_AUTO_SCORE, SUBJECT_MAX_FILES, SUBJECT_TASKS, UPDATE_ANNOUNCE_DELAY, _ts_from_name, data_root, group_dir, group_ids, list_image_files, load_settings, normalize_settings, quote_subject_display, quote_subject_names, quote_subject_user_ids, quote_subjects_list, safe_group_id, safe_image_name, save_settings
-from quote_identity import IDENTITY, IDENTITY_AVATAR_TASKS, _clean_ai_name, _clean_speaker_name, clean_speaker_title, fetch_avatar_bytes, load_identity_sync_settings, normalize_avatar, save_identity_sync_settings
+from quote_identity import IDENTITY, IDENTITY_AVATAR_TASKS, _clean_ai_name, _clean_speaker_name, clean_speaker_title, extract_quote_assign_clues, fetch_avatar_bytes, load_identity_sync_settings, normalize_avatar, save_identity_sync_settings
 from quote_semantic import SEMANTIC, SEMANTIC_RUNNER, _cosine, caption_quote, embed_text, embedding_signature, resolve_caption_provider_id, resolve_embedding_provider, semantic_status_sync
 from quote_sent import SENT, inject_sent_memory, remember_sent_quote
 from quote_views import _overview_sync, _payload_for, thumb_path, warm_thumbs_sync
@@ -4068,9 +4068,27 @@ class Quote_Plugin(Star):
             page_size = int(query.get("page_size", 48, type=int) or 48)
         except (TypeError, ValueError):
             page, page_size = 1, 48
+        raw_qnames = (query.get("quote_names") or query.get("quote_name") or "").strip()
+        quote_names = [s.strip() for s in raw_qnames.split(",") if s.strip()][:20] if raw_qnames else []
+        raw_hints = (query.get("hint_name") or query.get("hint_names") or "").strip()
+        hint_names = [s.strip() for s in raw_hints.split(",") if s.strip()][:16] if raw_hints else []
         try:
+            clue_pack = (
+                await asyncio.to_thread(
+                    extract_quote_assign_clues, gid, quote_names, hint_names
+                )
+                if (quote_names or hint_names)
+                else {"clues": [], "assigned_user_ids": set(), "hints": []}
+            )
             payload = await asyncio.to_thread(
-                IDENTITY.list_people, keyword, gid, page, page_size
+                IDENTITY.list_people,
+                keyword,
+                gid,
+                page,
+                page_size,
+                clue_pack["clues"],
+                None,
+                clue_pack["assigned_user_ids"],
             )
             counts = await asyncio.to_thread(self._subject_counts_sync)
             by_person = await asyncio.to_thread(self._person_quote_counts, counts)
@@ -4080,6 +4098,8 @@ class Quote_Plugin(Star):
         for item in payload["items"]:
             pid = str(item.get("person_id") or "")
             item["quote_count"] = int(by_person.get(pid, 0))
+        if clue_pack.get("hints"):
+            payload["match_hints"] = clue_pack["hints"]
         return json_response(payload)
 
     async def api_identity_detail(self):

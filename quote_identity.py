@@ -395,6 +395,425 @@ def save_identity_sync_settings(data) -> dict:
     return settings
 
 
+ASSIGN_RECOMMEND_MIN_SCORE = 0.35
+
+
+def _assign_expand_speaker_clues(raw_list) -> list[str]:
+    """把视觉/元数据里的说话人串展开成待匹配线索（保留原串以保护含逗号昵称，同时补清理头衔后的版本与拆分项）。"""
+    out: list[str] = []
+    seen: set[str] = set()
+
+    def _add(text: str) -> None:
+        s = str(text or "").strip()[:80]
+        if not s:
+            return
+        k = IdentityStore.name_key(s)
+        if not k or k in seen:
+            return
+        seen.add(k)
+        out.append(s)
+
+    for raw in raw_list or []:
+        s = str(raw or "").strip()[:80]
+        if not s:
+            continue
+        _add(s)
+        cleaned = clean_speaker_title(s)
+        if cleaned and cleaned != s:
+            _add(cleaned)
+        parts = [p.strip() for p in SPEAKER_SPLIT_RE.split(s) if p.strip()]
+        if len(parts) >= 2:
+            for part in parts[:6]:
+                _add(part)
+                cp = clean_speaker_title(part)
+                if cp and cp != part:
+                    _add(cp)
+    return out
+
+
+def extract_quote_assign_clues(
+    group_id: str,
+    quote_names: list[str] | None = None,
+    hint_names: list[str] | None = None,
+) -> dict:
+    """从目标语录的语义/元数据与外部昵称提示提取归属匹配线索。"""
+    gid = str(group_id or "").strip()
+    names = [str(n or "").strip() for n in (quote_names or []) if str(n or "").strip()][:20]
+    hints_raw = [str(h or "").strip() for h in (hint_names or []) if str(h or "").strip()][:16]
+    clues: list[dict] = []
+    assigned_user_ids: set[str] = set()
+    display_hints: list[str] = []
+    seen_hints: set[str] = set()
+
+    def _push_hint(val: str) -> None:
+        s = str(val or "").strip()[:48]
+        if not s:
+            return
+        k = IdentityStore.name_key(s)
+        if k and k not in seen_hints:
+            seen_hints.add(k)
+            display_hints.append(s)
+
+    if hints_raw:
+        expanded = _assign_expand_speaker_clues(hints_raw)
+        for h in hints_raw:
+            _push_hint(h)
+        if expanded:
+            clues.append({"speakers": expanded, "tags": [], "text": "", "caption": ""})
+
+    if gid and (names or hints_raw):
+        try:
+            meta_items = (META.load(gid) or {}).get("items") or {}
+        except Exception:
+            meta_items = {}
+        try:
+            import sys as _sys
+            sem_mod = _sys.modules.get("quote_semantic")
+            if sem_mod is not None and hasattr(sem_mod, "SEMANTIC"):
+                sem_items = (sem_mod.SEMANTIC.load(gid) or {}).get("items") or {}
+            else:
+                sem_items = (quote_db.load_semantic(gid) or {}).get("items") or {}
+        except Exception:
+            sem_items = {}
+
+        # 从同群已有手动/已确认归属语录提取「原识别昵称 -> QQ 号」历史映射
+        raw_history: dict[str, dict[str, list]] = {}
+        if isinstance(meta_items, dict):
+            for _q, _info in meta_items.items():
+                if not isinstance(_info, dict):
+                    continue
+                _uids = quote_subject_user_ids(_info)
+                if not _uids:
+                    continue
+                _raws: list[str] = []
+                _rn = str(_info.get("subject_raw_name") or "").strip()
+                if _rn:
+                    _raws.append(_rn)
+                _sem_row = sem_items.get(_q) if isinstance(sem_items, dict) else None
+                if isinstance(_sem_row, dict):
+                    _sp = str(_sem_row.get("speaker") or "").strip()
+                    if _sp and _sp != str(_info.get("subject_name") or "").strip():
+                        _raws.append(_sp)
+                for _r in _assign_expand_speaker_clues(_raws):
+                    _rk = IdentityStore.name_key(_r)
+                    if len(_rk) < 2:
+                        continue
+                    bucket = raw_history.setdefault(_rk, {})
+                    for _u in _uids:
+                        entry = bucket.get(_u)
+                        if entry is None:
+                            bucket[_u] = [1, _r[:24]]
+                        else:
+                            entry[0] += 1
+
+        for qname in names:
+            info = meta_items.get(qname) if isinstance(meta_items, dict) else {}
+            if not isinstance(info, dict):
+                info = {}
+            sem = sem_items.get(qname) if isinstance(sem_items, dict) else {}
+            if not isinstance(sem, dict):
+                sem = {}
+            uids = quote_subject_user_ids(info)
+            for uid in uids:
+                assigned_user_ids.add(uid)
+            raw_speakers: list[str] = []
+            sem_speakers = sem.get("speakers")
+            if isinstance(sem_speakers, list):
+                for sp in sem_speakers:
+                    s = str(sp or "").strip()
+                    if s:
+                        raw_speakers.append(s)
+                        _push_hint(s)
+            sem_sp = str(sem.get("speaker") or "").strip()
+            if sem_sp:
+                raw_speakers.append(sem_sp)
+                _push_hint(sem_sp)
+            raw_name = str(info.get("subject_raw_name") or "").strip()
+            if raw_name:
+                raw_speakers.append(raw_name)
+                _push_hint(raw_name)
+            subj_name = str(info.get("subject_name") or "").strip()
+            if subj_name and not uids:
+                raw_speakers.append(subj_name)
+                _push_hint(subj_name)
+            tags = [
+                str(t or "").strip()
+                for t in (sem.get("tags") or info.get("tags") or [])
+                if str(t or "").strip()
+            ][:16]
+            text = str(sem.get("visible_text") or "")[:600]
+            caption = str(sem.get("caption") or info.get("caption") or "")[:200]
+            expanded_speakers = _assign_expand_speaker_clues(raw_speakers)
+            if expanded_speakers or tags or text or caption:
+                clues.append(
+                    {
+                        "speakers": expanded_speakers,
+                        "tags": tags,
+                        "text": text,
+                        "caption": caption,
+                    }
+                )
+
+        if raw_history and clues:
+            for clue in clues:
+                h_hits: dict[str, tuple[float, str]] = {}
+                for sp in clue.get("speakers") or []:
+                    sp_key = IdentityStore.name_key(sp)
+                    if len(sp_key) < 2:
+                        continue
+                    exact = raw_history.get(sp_key)
+                    if exact:
+                        for uid, (cnt, raw_lbl) in exact.items():
+                            sc = min(0.97, round(0.93 + 0.015 * min(cnt - 1, 3), 3))
+                            prev = h_hits.get(uid)
+                            if prev is None or sc > prev[0]:
+                                h_hits[uid] = (sc, f"历史归属匹配「{raw_lbl[:20]}」")
+                    else:
+                        for h_key, h_bucket in raw_history.items():
+                            if abs(len(h_key) - len(sp_key)) > 3:
+                                continue
+                            ratio = difflib.SequenceMatcher(None, sp_key, h_key).ratio()
+                            if ratio >= 0.72:
+                                sc = round(min(0.87, ratio * 0.88), 3)
+                                for uid, (_cnt, raw_lbl) in h_bucket.items():
+                                    prev = h_hits.get(uid)
+                                    if prev is None or sc > prev[0]:
+                                        h_hits[uid] = (sc, f"历史归属相似「{raw_lbl[:20]}」")
+                if h_hits:
+                    clue["history_hits"] = h_hits
+    return {
+        "clues": clues,
+        "assigned_user_ids": assigned_user_ids,
+        "hints": display_hints[:8],
+    }
+
+
+def _score_token_vs_clue(
+    clue_key: str,
+    token_name: str,
+    token_key: str,
+    is_alias: bool,
+    same_group: bool,
+    alias_conf: float,
+) -> tuple[float, str, str]:
+    """计算单个说话人线索与某个人物身份词（昵称/俗名）的匹配置信度 [0, 1]。"""
+    if not clue_key or not token_key:
+        return 0.0, "", ""
+    grp_factor = 1.0 if same_group else 0.94
+    kind_label = "俗名" if is_alias else "昵称"
+    src = "alias" if is_alias else "name"
+    short_name = token_name[:20]
+
+    if token_key == clue_key:
+        if is_alias:
+            base = min(0.99, 0.92 + 0.07 * max(0.0, min(1.0, alias_conf)))
+            return round(base * grp_factor, 3), f"俗名匹配「{short_name}」", src
+        return round(0.98 * grp_factor, 3), f"昵称精确匹配「{short_name}」", src
+
+    if len(token_key) >= 2 and len(clue_key) >= 2 and (token_key in clue_key or clue_key in token_key):
+        overlap = min(len(token_key), len(clue_key)) / max(len(token_key), len(clue_key))
+        base = 0.72 + 0.22 * overlap
+        if is_alias:
+            base *= 0.95 + 0.05 * max(0.0, min(1.0, alias_conf))
+        return round(min(0.95, base * grp_factor), 3), f"{kind_label}包含「{short_name}」", src
+
+    if len(token_key) >= 2 and len(clue_key) >= 2:
+        ratio = difflib.SequenceMatcher(None, token_key, clue_key).ratio()
+        short_s, long_s = (
+            (token_key, clue_key) if len(token_key) <= len(clue_key) else (clue_key, token_key)
+        )
+        if len(short_s) >= 2 and len(long_s) > len(short_s) and len(long_s) <= 48:
+            win = len(short_s)
+            best_part = 0.0
+            for idx in range(len(long_s) - win + 1):
+                pr = difflib.SequenceMatcher(None, short_s, long_s[idx : idx + win]).ratio()
+                if pr > best_part:
+                    best_part = pr
+            if best_part >= 0.65:
+                part_eff = best_part * (0.76 + 0.24 * (len(short_s) / len(long_s)))
+                if part_eff > ratio:
+                    ratio = part_eff
+        if ratio >= 0.45:
+            base = ratio * 0.88
+            if is_alias:
+                base *= 0.96 + 0.04 * max(0.0, min(1.0, alias_conf))
+            return round(min(0.87, base * grp_factor), 3), f"{kind_label}相似「{short_name}」", src
+        # 无序字符重叠（捕捉倒序/改字昵称，例如「药小枚」↔「小补药」）
+        c1: dict[str, int] = {}
+        for ch in token_key:
+            c1[ch] = c1.get(ch, 0) + 1
+        shared = 0
+        for ch in clue_key:
+            rem = c1.get(ch, 0)
+            if rem > 0:
+                shared += 1
+                c1[ch] = rem - 1
+        if shared >= 2:
+            dice = (2.0 * shared) / (len(token_key) + len(clue_key))
+            if dice >= 0.55:
+                base = dice * 0.76
+                if is_alias:
+                    base *= 0.96 + 0.04 * max(0.0, min(1.0, alias_conf))
+                return round(min(0.76, base * grp_factor), 3), f"{kind_label}字形重叠「{short_name}」", src
+    return 0.0, "", ""
+
+
+def _score_person_for_assign(
+    tokens: list[tuple[str, str, bool, bool, float]],
+    user_ids: list[str],
+    clues: list[dict],
+    assigned_uids: set[str],
+    blocked_keys: set[str],
+) -> tuple[float, str, str, bool]:
+    """为单个人物计算相对目标语录线索的综合置信度/相似度。"""
+    is_assigned = any(uid in assigned_uids for uid in user_ids)
+    if not clues:
+        if is_assigned:
+            return 0.0, "当前已归属", "assigned", True
+        return 0.0, "", "", False
+
+    best_score = 0.0
+    best_reason = ""
+    best_source = ""
+    matched_quotes = 0
+    uid_set = set(user_ids)
+
+    for clue in clues:
+        q_score = 0.0
+        q_reason = ""
+        q_source = ""
+
+        # 0. 同群历史手动归属映射（例：曾把原识别名「药小枚」归给 药夫人）
+        h_hits = clue.get("history_hits") or {}
+        if h_hits:
+            for uid in user_ids:
+                hit = h_hits.get(uid)
+                if hit and float(hit[0]) > q_score:
+                    q_score, q_reason, q_source = float(hit[0]), str(hit[1]), "history"
+
+        # 1. 主线索：说话人名称（视觉 speakers/speaker、subject_raw_name、hint_name）
+        for sp in clue.get("speakers") or []:
+            sp_key = IdentityStore.name_key(sp)
+            if not sp_key or sp_key in blocked_keys:
+                continue
+            if sp_key in uid_set:
+                if 0.97 > q_score:
+                    q_score, q_reason, q_source = 0.97, f"QQ 匹配「{sp_key}」", "name"
+                continue
+            for t_name, t_key, is_alias, same_group, conf in tokens:
+                if t_key in blocked_keys:
+                    continue
+                sc, rs, sr = _score_token_vs_clue(sp_key, t_name, t_key, is_alias, same_group, conf)
+                if sc > q_score:
+                    q_score, q_reason, q_source = sc, rs, sr
+
+        # 2. 次线索：标签 / 截图可见正文 / 摘要提及
+        tags = clue.get("tags") or []
+        if tags and q_score < 0.84:
+            for tag in tags:
+                tk = IdentityStore.name_key(tag)
+                if len(tk) < 2 or tk in blocked_keys:
+                    continue
+                for t_name, t_key, is_alias, _sg, _conf in tokens:
+                    if len(t_key) < 2 or t_key in blocked_keys:
+                        continue
+                    if tk == t_key:
+                        sc = 0.84 if is_alias else 0.82
+                        if sc > q_score:
+                            q_score, q_reason, q_source = sc, f"标签提及「{t_name[:20]}」", "tag"
+                    elif len(tk) >= 3 and len(t_key) >= 3:
+                        ratio = difflib.SequenceMatcher(None, t_key, tk).ratio()
+                        if ratio >= 0.72:
+                            sc = round(ratio * 0.78, 3)
+                            if sc > q_score:
+                                q_score, q_reason, q_source = sc, f"标签相似「{t_name[:20]}」", "tag"
+
+        raw_text = str(clue.get("text") or "")
+        raw_cap = str(clue.get("caption") or "")
+        if (raw_text or raw_cap) and q_score < 0.78:
+            text_lines = [IdentityStore.name_key(ln[:40]) for ln in raw_text.splitlines() if ln.strip()]
+            text_key = IdentityStore.name_key(raw_text)
+            cap_key = IdentityStore.name_key(raw_cap)
+            for t_name, t_key, is_alias, _sg, _conf in tokens:
+                if len(t_key) < 2 or t_key in blocked_keys:
+                    continue
+                # 行首或 @提及（聊天截图里每条发言的说话人往往在行首）
+                if any(ln.startswith(t_key) or (f"@{t_key}" in ln) for ln in text_lines):
+                    sc = 0.78 if (len(t_key) >= 2 and (len(t_key) >= 3 or is_alias)) else 0.72
+                    if sc > q_score:
+                        q_score, q_reason, q_source = sc, f"截图正文提及「{t_name[:20]}」", "text"
+                    continue
+                if len(t_key) >= 3 and (t_key in text_key or t_key in cap_key):
+                    if 0.66 > q_score:
+                        q_score, q_reason, q_source = 0.66, f"正文/摘要提及「{t_name[:20]}」", "text"
+                elif len(t_key) == 2 and is_alias and (t_key in text_key or t_key in cap_key):
+                    if 0.58 > q_score:
+                        q_score, q_reason, q_source = 0.58, f"正文提及俗名「{t_name[:20]}」", "text"
+
+        if q_score >= ASSIGN_RECOMMEND_MIN_SCORE:
+            matched_quotes += 1
+        if q_score > best_score:
+            best_score, best_reason, best_source = q_score, q_reason, q_source
+
+    if best_score >= ASSIGN_RECOMMEND_MIN_SCORE:
+        if len(clues) > 1 and matched_quotes > 1:
+            best_score = min(0.99, round(best_score + min(0.05, 0.015 * (matched_quotes - 1)), 3))
+            best_reason = f"{best_reason}（命中 {matched_quotes}/{len(clues)} 条）"
+        return best_score, best_reason, best_source, is_assigned
+    if is_assigned:
+        return 0.0, "当前已归属", "assigned", True
+    return 0.0, "", "", False
+
+
+def _score_person_for_query(
+    needle: str,
+    needle_key: str,
+    display: str,
+    person_id: str,
+    user_ids: list[str],
+    tokens: list[tuple[str, str, bool, bool, float]],
+) -> float:
+    """计算手动搜索框关键词 q 对人物的匹配度（精确 > 前缀 > 包含 > 模糊相似）。"""
+    if not needle:
+        return 0.0
+    best = 0.0
+    for uid in user_ids:
+        u = str(uid).lower()
+        if u == needle:
+            best = max(best, 1.0)
+        elif u.startswith(needle):
+            best = max(best, 0.92)
+        elif needle in u:
+            best = max(best, 0.80)
+    if str(person_id or "").lower() == needle:
+        best = max(best, 0.96)
+    elif needle in str(person_id or "").lower():
+        best = max(best, 0.76)
+
+    disp_l = str(display or "").lower()
+    if disp_l == needle:
+        best = max(best, 1.0)
+    elif disp_l.startswith(needle):
+        best = max(best, 0.91)
+    elif needle in disp_l:
+        best = max(best, 0.82)
+
+    for t_name, t_key, is_alias, _sg, _conf in tokens:
+        tl = t_name.lower()
+        if tl == needle or (needle_key and t_key == needle_key):
+            best = max(best, 0.99 if is_alias else 0.98)
+        elif tl.startswith(needle) or (needle_key and t_key.startswith(needle_key)):
+            best = max(best, 0.89 if is_alias else 0.87)
+        elif needle in tl or (needle_key and needle_key in t_key):
+            best = max(best, 0.80 if is_alias else 0.78)
+        elif len(needle_key) >= 2 and len(t_key) >= 2:
+            ratio = difflib.SequenceMatcher(None, needle_key, t_key).ratio()
+            if ratio >= 0.55:
+                best = max(best, round(ratio * 0.74, 3))
+    return best
+
+
+
 class IdentityStore:
     """人物档案：QQ 号 → 昵称历史 / 头像历史；同一人的多个号可合并成一个 person。"""
 
@@ -1111,13 +1530,31 @@ class IdentityStore:
             }
         return payload
 
-    def list_people(self, keyword: str = "", group_id: str = "", page: int = 1, page_size: int = 48) -> dict:
+    def list_people(
+        self,
+        keyword: str = "",
+        group_id: str = "",
+        page: int = 1,
+        page_size: int = 48,
+        quote_clues: list[dict] | None = None,
+        hint_names: list[str] | None = None,
+        assigned_user_ids: set[str] | None = None,
+    ) -> dict:
         needle = str(keyword or "").strip().lower()
+        needle_key = self.name_key(keyword) if needle else ""
         gid = str(group_id or "").strip()
+        clues: list[dict] = list(quote_clues or [])
+        if hint_names:
+            expanded = _assign_expand_speaker_clues(hint_names)
+            if expanded:
+                clues.insert(0, {"speakers": expanded, "tags": [], "text": "", "caption": ""})
+        assigned_uids = {str(u) for u in (assigned_user_ids or set()) if str(u)}
+        has_clues = bool(clues or assigned_uids)
         with self._lock:
             state = self._load_locked()
             users = state.get("users") or {}
             persons = state.get("persons") or {}
+            blocked_keys = set((state.get("blocked") or {}).keys())
             rows = []
             for person_id, person in persons.items():
                 user_ids = [uid for uid in (person.get("user_ids") or []) if uid in users]
@@ -1148,30 +1585,91 @@ class IdentityStore:
                     nk = self.name_key((item or {}).get("name") or "")
                     if nk and nk not in alias_keys:
                         name_keys.add(nk)
+
+                tokens: list[tuple[str, str, bool, bool, float]] = []
+                if needle or has_clues:
+                    seen_tok: dict[tuple[str, bool], int] = {}
+                    for arow in alias_rows:
+                        aname = str(arow.get("name") or "").strip()
+                        akey = self.name_key(aname)
+                        if not akey:
+                            continue
+                        agid = str(arow.get("group_id") or "").strip()
+                        same_g = (not gid) or (not agid) or (agid == gid)
+                        conf = float(arow.get("confidence") or 1.0)
+                        tk = (akey, True)
+                        if tk not in seen_tok:
+                            seen_tok[tk] = len(tokens)
+                            tokens.append((aname, akey, True, same_g, conf))
+                    for raw_n in ([display] + [str((item or {}).get("name") or "") for item in names]):
+                        n_str = str(raw_n or "").strip()
+                        n_key = self.name_key(n_str)
+                        if not n_key:
+                            continue
+                        tk = (n_key, False)
+                        if tk not in seen_tok:
+                            seen_tok[tk] = len(tokens)
+                            tokens.append((n_str, n_key, False, True, 1.0))
+
+                q_score = 0.0
                 if needle:
-                    haystack = (
-                        [display, person_id]
-                        + [str(uid) for uid in user_ids]
-                        + [str(item.get("name") or "") for item in names]
-                        + [str(row.get("name") or "") for row in alias_rows]
+                    q_score = _score_person_for_query(
+                        needle, needle_key, display, person_id, user_ids, tokens
                     )
-                    if not any(needle in item.lower() for item in haystack):
+                    if q_score <= 0.0:
                         continue
-                rows.append(
-                    {
-                        "person_id": person_id,
-                        "pid": str(person.get("pid") or person_key(person_id)),
-                        "user_ids": user_ids,
-                        "display_name": display or user_ids[0],
-                        "avatar_sha": avatar_sha,
-                        "alias_count": len(alias_keys),
-                        "name_count": len(name_keys),
-                        "groups": sorted(groups),
-                        "last_seen": last_seen,
-                        "is_merged": len(user_ids) > 1,
-                    }
+
+                match_score = 0.0
+                match_reason = ""
+                match_source = ""
+                is_assigned = False
+                if has_clues:
+                    match_score, match_reason, match_source, is_assigned = _score_person_for_assign(
+                        tokens, user_ids, clues, assigned_uids, blocked_keys
+                    )
+
+                row_item = {
+                    "person_id": person_id,
+                    "pid": str(person.get("pid") or person_key(person_id)),
+                    "user_ids": user_ids,
+                    "display_name": display or user_ids[0],
+                    "avatar_sha": avatar_sha,
+                    "alias_count": len(alias_keys),
+                    "name_count": len(name_keys),
+                    "groups": sorted(groups),
+                    "last_seen": last_seen,
+                    "is_merged": len(user_ids) > 1,
+                }
+                if has_clues or needle:
+                    row_item["match_score"] = match_score
+                    row_item["match_reason"] = match_reason
+                    row_item["match_source"] = match_source
+                    row_item["recommended"] = match_score >= ASSIGN_RECOMMEND_MIN_SCORE
+                row_item["_q_score"] = q_score
+                row_item["_is_assigned"] = is_assigned
+                rows.append(row_item)
+
+            if needle:
+                rows.sort(
+                    key=lambda row: (
+                        -float(row.get("_q_score") or 0.0),
+                        -float(row.get("match_score") or 0.0),
+                        -int(bool(row.get("_is_assigned"))),
+                        -row["last_seen"],
+                    )
                 )
-            rows.sort(key=lambda row: -row["last_seen"])
+            elif has_clues:
+                rows.sort(
+                    key=lambda row: (
+                        -2 if row.get("recommended") else (-1 if row.get("_is_assigned") else 0),
+                        -float(row.get("match_score") or 0.0),
+                        -int(bool(row.get("_is_assigned"))),
+                        -row["last_seen"],
+                    )
+                )
+            else:
+                rows.sort(key=lambda row: -row["last_seen"])
+
             total = len(rows)
             try:
                 page = max(1, int(page or 1))
@@ -1180,7 +1678,11 @@ class IdentityStore:
                 page, page_size = 1, 48
             pages = max(1, math.ceil(total / page_size)) if total else 1
             start = (page - 1) * page_size
-            items = rows[start: start + page_size]
+            items = []
+            for row in rows[start: start + page_size]:
+                row.pop("_q_score", None)
+                row.pop("_is_assigned", None)
+                items.append(row)
         return {
             "total": total,
             "page": page,

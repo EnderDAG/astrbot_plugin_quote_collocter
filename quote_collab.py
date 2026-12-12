@@ -40,7 +40,7 @@ from quote_core import (
     quote_subject_user_ids,
     quote_subjects_list,
 )
-from quote_identity import IDENTITY
+from quote_identity import IDENTITY, extract_quote_assign_clues
 from quote_semantic import SEMANTIC, SEMANTIC_RUNNER, resolve_caption_provider_id, semantic_status_sync
 
 from astrbot.api import logger
@@ -913,17 +913,39 @@ async def handle_people(request: web.Request) -> web.Response:
     if group_id not in _session_group_ids(session):
         return web.json_response({"error": "forbidden"}, status=403)
     keyword = str(request.query.get("keyword") or "")
-    data = await asyncio.to_thread(IDENTITY.list_people, keyword, group_id, 1, 30)
+    raw_qnames = str(request.query.get("quote_names") or request.query.get("quote_name") or "").strip()
+    quote_names = [s.strip() for s in raw_qnames.split(",") if s.strip()][:20] if raw_qnames else []
+    raw_hints = str(request.query.get("hint_name") or request.query.get("hint_names") or "").strip()
+    hint_names = [s.strip() for s in raw_hints.split(",") if s.strip()][:16] if raw_hints else []
+    clue_pack = (
+        await asyncio.to_thread(extract_quote_assign_clues, group_id, quote_names, hint_names)
+        if (quote_names or hint_names)
+        else {"clues": [], "assigned_user_ids": set(), "hints": []}
+    )
+    data = await asyncio.to_thread(
+        IDENTITY.list_people,
+        keyword,
+        group_id,
+        1,
+        30,
+        clue_pack["clues"],
+        None,
+        clue_pack["assigned_user_ids"],
+    )
     return web.json_response(
         {
             "ok": True,
             "total": data.get("total"),
+            "match_hints": clue_pack.get("hints") or [],
             "items": [
                 {
                     "pid": str(item.get("pid") or ""),
                     "name": str(item.get("display_name") or ""),
                     "count": int(item.get("quote_count") or 0),
                     "avatar_sha": str(item.get("avatar_sha") or ""),
+                    "match_score": float(item.get("match_score") or 0.0),
+                    "match_reason": str(item.get("match_reason") or ""),
+                    "recommended": bool(item.get("recommended")),
                 }
                 for item in (data.get("items") or [])
             ],

@@ -378,14 +378,26 @@
   function toggleSelect(name) {
     if (state.selected.has(name)) state.selected.delete(name); else state.selected.add(name);
     renderQuotes();
+    searchPeople().catch(() => {});
+  }
+
+  function formatPersonOption(p) {
+    const score = Number(p.match_score || 0);
+    const prefix = (p.recommended || score >= 0.35) ? `★ ${Math.round(score * 100)}% ` : "";
+    const reason = p.match_reason ? ` · ${p.match_reason}` : "";
+    return `<option value="${esc(p.pid)}">${esc(prefix + p.name)}（${p.count} 张${esc(reason)}）</option>`;
   }
 
   // ---- 人物 ----
   async function searchPeople() {
     const kw = $("person-q").value.trim();
-    const data = await api("people?group_id=" + encodeURIComponent(state.me.group_id) + "&keyword=" + encodeURIComponent(kw));
+    const selNames = Array.from(state.selected || []).slice(0, 20).join(",");
+    const qs = "people?group_id=" + encodeURIComponent(state.me.group_id)
+      + "&keyword=" + encodeURIComponent(kw)
+      + (selNames ? "&quote_names=" + encodeURIComponent(selNames) : "");
+    const data = await api(qs);
     state.people = data.items || [];
-    $("person-list").innerHTML = state.people.map((p) => `<option value="${esc(p.pid)}">${esc(p.name)}（${p.count} 张）</option>`).join("") || '<option value="">无匹配人物</option>';
+    $("person-list").innerHTML = state.people.map(formatPersonOption).join("") || '<option value="">无匹配人物</option>';
   }
 
   // ---- 大图查看 ----
@@ -445,8 +457,9 @@
       state.lbLast = it.name;
       const hintEl = $("lb-sem-hint");
       if (hintEl) hintEl.value = "";
-    }
-    if (!state.lbPeopleLoaded) {
+      state.lbPeopleLoaded = true;
+      lbSearchPeople().catch(() => {});
+    } else if (!state.lbPeopleLoaded) {
       state.lbPeopleLoaded = true;
       lbSearchPeople().catch(() => {});
     }
@@ -476,10 +489,12 @@
   }
   async function lbSearchPeople() {
     const kw = $("lb-person-q").value.trim();
+    const it = lightboxItem();
+    const qn = it && it.name ? "&quote_names=" + encodeURIComponent(it.name) : "";
     try {
-      const data = await api("people?group_id=" + encodeURIComponent(state.me.group_id) + "&keyword=" + encodeURIComponent(kw));
+      const data = await api("people?group_id=" + encodeURIComponent(state.me.group_id) + "&keyword=" + encodeURIComponent(kw) + qn);
       state.lbPeople = data.items || [];
-      $("lb-person-list").innerHTML = state.lbPeople.map((p) => `<option value="${esc(p.pid)}">${esc(p.name)}（${p.count} 张）</option>`).join("") || '<option value="">无匹配人物</option>';
+      $("lb-person-list").innerHTML = state.lbPeople.map(formatPersonOption).join("") || '<option value="">无匹配人物</option>';
     } catch (e) { toast(e.message); }
   }
   async function lbAssign(pid, mode) {
