@@ -236,7 +236,22 @@ from quote_weekly_image import (
 from quote_autotag import AUTOTAG
 from quote_core import ADMIN_ONLY, DATA_ROOT, DEFAULT_SETTINGS, IDENTITY_AUTO_SYNC_AVATARS, IDENTITY_AUTO_SYNC_MAX_HOURS, IDENTITY_AUTO_SYNC_MIN_HOURS, IDENTITY_AUTO_SYNC_TICK, IDENTITY_CLUSTER_MIN_SIZE, IDENTITY_MATCH_THRESHOLD, IDENTITY_SYNC_LIMIT, IMAGE_EXTS, META, PLUGIN_DATA_DIR, PLUGIN_NAME, PLUGIN_VERSION, RECALL_MARK_RAW_LIMIT, RECALL_MARK_RE, RECALL_MAX_IMAGES, RECALL_RECENT_AGE, RECALL_RECENT_LIMIT, RECALL_REMIND_HEAD, RECALL_TOOL_NAME, RECALL_TOP_K, SEMANTIC_DEFAULT_MIN_SCORE, SENT_INJECT_MAX, SENT_KEEP, SENT_MAX_AGE, SPEAKER_SPLIT_RE, SUBJECT_AUTO_SCORE, SUBJECT_MAX_FILES, SUBJECT_TASKS, UPDATE_ANNOUNCE_DELAY, _ts_from_name, data_root, group_dir, group_ids, list_image_files, load_settings, normalize_settings, quote_subject_display, quote_subject_names, quote_subject_user_ids, quote_subjects_list, safe_group_id, safe_image_name, save_settings
 from quote_identity import IDENTITY, IDENTITY_AVATAR_TASKS, _clean_ai_name, _clean_speaker_name, clean_speaker_title, extract_quote_assign_clues, fetch_avatar_bytes, load_identity_sync_settings, normalize_avatar, save_identity_sync_settings
-from quote_semantic import SEMANTIC, SEMANTIC_RUNNER, _cosine, caption_quote, embed_text, embedding_signature, resolve_caption_provider_id, resolve_embedding_provider, semantic_status_sync
+from quote_semantic import (
+    SEMANTIC,
+    SEMANTIC_RUNNER,
+    _cosine,
+    caption_quote,
+    embed_text,
+    embedding_signature,
+    list_host_model_providers,
+    load_semantic_model_config,
+    resolve_caption_provider_id,
+    resolve_embedding_provider,
+    sanitize_model_config,
+    save_semantic_model_config,
+    semantic_status_sync,
+    test_semantic_model_config,
+)
 from quote_sent import SENT, inject_sent_memory, remember_sent_quote
 from quote_views import _overview_sync, _payload_for, thumb_path, warm_thumbs_sync
 from quote_stats import _ranking_text_sync, _statistics_sync
@@ -502,6 +517,8 @@ class Quote_Plugin(Star):
         route("group/delete", self.api_delete_group, ["POST"], "清空并删除某个群的语录目录")
         route("settings", self.api_settings, ["GET", "POST"], "读取/保存群设置")
         route("semantic/status", self.api_semantic_status, ["GET"], "语义索引状态与模型可用性")
+        route("semantic/models", self.api_semantic_models, ["GET", "POST"], "读取或保存向量模型与语义模型配置")
+        route("semantic/models/test", self.api_semantic_models_test, ["POST"], "测试向量模型或语义模型连通性")
         route("semantic/run", self.api_semantic_run, ["POST"], "启动或取消一键语义化任务")
         route("semantic/progress", self.api_semantic_progress, ["GET"], "语义化任务进度")
         route("semantic/reset", self.api_semantic_reset, ["POST"], "清空某群的语义索引")
@@ -2295,6 +2312,61 @@ class Quote_Plugin(Star):
             return error_response(f"读取语义状态失败：{exc}", status_code=500)
         status["task"] = SEMANTIC_RUNNER.state
         return json_response(status)
+
+    async def api_semantic_models(self):
+        if request.method.upper() == "GET":
+            try:
+                cfg = await asyncio.to_thread(load_semantic_model_config)
+                caps = await asyncio.to_thread(list_host_model_providers, self.context)
+            except Exception as exc:
+                logger.error(f"[quote] 读取模型配置失败：{exc}", exc_info=True)
+                return error_response(f"读取模型配置失败：{exc}", status_code=500)
+            return json_response({
+                "ok": True,
+                "config": sanitize_model_config(cfg),
+                "capabilities": caps,
+            })
+        body = await request.json(default={}) or {}
+        if not isinstance(body, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        patch = body.get("config") if isinstance(body.get("config"), dict) else body
+        try:
+            saved = await asyncio.to_thread(save_semantic_model_config, patch)
+            caps = await asyncio.to_thread(list_host_model_providers, self.context)
+            status = await asyncio.to_thread(semantic_status_sync, self.context)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        except Exception as exc:
+            logger.error(f"[quote] 保存模型配置失败：{exc}", exc_info=True)
+            return error_response(f"保存模型配置失败：{exc}", status_code=500)
+        status["task"] = SEMANTIC_RUNNER.state
+        logger.info(
+            f"[quote] 更新模型配置：向量={saved['embedding']['mode']}({saved['embedding']['model'] or saved['embedding']['provider_id'] or 'auto'})，"
+            f"语义={saved['semantic']['mode']}({saved['semantic']['model'] or saved['semantic']['provider_id'] or 'auto'})"
+        )
+        return json_response({
+            "ok": True,
+            "config": sanitize_model_config(saved),
+            "capabilities": caps,
+            "status": status,
+        })
+
+    async def api_semantic_models_test(self):
+        body = await request.json(default={}) or {}
+        if not isinstance(body, dict):
+            return error_response("请求体必须是 JSON 对象", status_code=400)
+        target = str(body.get("target") or "both").strip().lower()
+        if target not in ("embedding", "semantic", "both"):
+            target = "both"
+        draft = body.get("config") if isinstance(body.get("config"), dict) else None
+        try:
+            result = await test_semantic_model_config(self.context, target=target, draft=draft)
+        except ValueError as exc:
+            return error_response(str(exc), status_code=400)
+        except Exception as exc:
+            logger.error(f"[quote] 测试模型连通性失败：{exc}", exc_info=True)
+            return error_response(f"测试失败：{exc}", status_code=500)
+        return json_response(result)
 
     async def api_semantic_run(self):
         body = await request.json(default={}) or {}

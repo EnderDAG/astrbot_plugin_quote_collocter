@@ -1,3 +1,8 @@
+## v3.7.0（2026-12-15）
+- 新增 `quote_semantic.py`：向量/语义模型配置持久化到 SQLite `doc` 表（密钥脱敏返回）、`list_host_model_providers`、`CustomEmbeddingProvider`（维度自动探测与 400 dimensions 回退）、自定义 OpenAI 兼容请求、`test_semantic_model_config` 连通性测试。
+- 管理页新增「语义模型」配置区与连通性测试；`GET/POST semantic/models`、`POST semantic/models/test` 路由接入一键语义化、自动打标、协作重跑、查重与 AI 召回全链路。
+- 双端同步：AstrBot 与 DSH 版（0.23.0）同步实现并保持 UI 一致。
+
 ## v3.6.2（2026-12-13）
 - 手动选择归属智能置顶：`GET identity/list` 与协作页 `GET /api/people` 扩展可选 `quote_names` / `hint_name` 参数，在分页前综合评估同群历史手动归属映射（`subject_raw_name → 人物`）、已确认俗名置信度、历史群昵称/名片（精确 > 包含 > 局部滑动窗口模糊 > 无序字形重叠）以及语录标签/截图正文线索，自动将高置信度/高相似度候选人物置顶。
 - 管理页与协作页展示升级：管理页归属弹窗新增「高匹配推荐（按置信度/相似度置顶）」分区、百分比置信度徽章与匹配原因（兼容浅/深主题），覆盖单条、批量、「待确认归属」与变体聚类；协作维护页切图/多选时自动刷新人物列表并标注 `★ XX%` 置顶；同步优化搜索框关键词匹配排序；AstrBot 与 DSH 双端同步。
