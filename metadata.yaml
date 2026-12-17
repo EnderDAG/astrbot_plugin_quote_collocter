@@ -53,6 +53,7 @@ desc: |
 
   完整版本历史见 [CHANGELOG.md](https://github.com/EnderDAG/astrbot_plugin_quote_collocter/blob/main/CHANGELOG.md)。
 
+  **v3.8.0**：AI 召回升级为「字面命中 + 向量」混合召回——在 caption/标签/OCR 原文里精确或分词命中的候选按命中度加权置顶，Top 候选由 3 提到 8，并在日志与候选里标注字面命中；同步双端（AstrBot + DSH）。
   **v3.7.0**：语义模型独立配置——新增 quote_semantic.py（向量/语义模型配置持久化、密钥脱敏、主机提供商列表、自定义 OpenAI 兼容 Embedding 维度探测与 400 回退、连通性测试），管理页新增「语义模型」设置与测试，接入一键语义化、自动打标、协作重跑、查重与 AI 召回；同步双端（AstrBot + DSH）。
   **v3.6.2**：手动选择归属人物智能置顶——单条/批量指定归属、「待确认归属」与协作维护页均按置信度/相似度优先将高匹配候选人物置顶，综合同群历史手动归属映射、已确认俗名、群昵称/曾用名（含局部滑动窗口与无序字形重叠）、标签与截图正文线索，展示百分比置信度与匹配原因，并优化搜索框关键词相关性排序；同步双端（AstrBot + DSH）。
   **v3.6.1**：优化小时临时语录池实测体验——修复 AstrBot 预览摘要（`caption`）漏读 `semantic_item` 导致空白的问题；过滤 `/语录`、`语录`、`抽语录` 等插件指令不计入发言活跃度；跨小时独立切换门槛提高至 10 条，本小时 1–9 条期间按缺口比例平滑融合上一小时活跃画像，防止零星消息顶掉上小时分布；同步双端（AstrBot + DSH）。
@@ -95,7 +96,7 @@ help: |
   开启群设置里的「让 AI 记住发过的语录」「允许 AI 语义召回并发送」后，机器人可以按语义检索并发送语录。
 
   数据保存在 data/plugin_data/quote_collocter/（quote.db 与 quotes_data/ 图片），备份整个目录即可。
-version: v3.7.0
+version: v3.8.0
 author: enderdag
 repo: https://github.com/EnderDAG/astrbot_plugin_quote_collocter
 astrbot_version: ">=4.17,<5"

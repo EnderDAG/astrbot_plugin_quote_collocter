@@ -130,7 +130,7 @@ except Exception:  # pragma: no cover - Pillow 缺失时退化为原图
 from quote_core import *  # noqa: F401,F403
 import quote_temp_pool
 from quote_identity import IDENTITY, IdentityStore, _clean_ai_name, _clean_speaker_name
-from quote_core import META, group_dir, safe_image_name
+from quote_core import META, group_dir, safe_image_name, RECALL_LITERAL_BOOST
 from quote_semantic import SEMANTIC, _cosine
 
 
@@ -148,14 +148,83 @@ def _restricted_allowed(group_id: str) -> bool:
         return False
 
 
+_RECALL_TERM_SPLIT_RE = re.compile(r"[\s,，。.;；:：!！?？、/|\\]+")
+_RECALL_PUNCT_RE = re.compile(r"[^0-9a-z\u4e00-\u9fff]+")
+
+
+def _recall_literal_text(text) -> str:
+    return _RECALL_PUNCT_RE.sub("", str(text or "").lower())
+
+
+def recall_literal_match(keyword: str, entry: dict) -> dict:
+    """v3.8.0 混合召回：计算检索词与候选（caption / tags / OCR 原文 / 语气）的字面命中度。
+
+    返回 {"literal": 0~1, "whole": bool, "terms": 命中词数, "total": 切词数, "coverage": 0~1}。
+    规则：
+      * 整句（去空白/标点、转小写）出现在候选文本中 → literal=1.0（整句命中）；
+      * 否则按空格/标点拆成关键词，统计命中词覆盖率；
+      * 中文长词（≥4 字）未整词命中时按 2-gram 覆盖率给部分分（上限 0.5），
+        让「叫法也太犯规了」这类自然查询也能沾到字面，同时避免单字噪声。
+    """
+    empty = {"literal": 0.0, "whole": False, "terms": 0, "total": 0, "coverage": 0.0}
+    q = _recall_literal_text(keyword)
+    if not q or not isinstance(entry, dict):
+        return empty
+    parts = []
+    for key in ("caption", "visible_text", "tone"):
+        v = _recall_literal_text(entry.get(key) or "")
+        if v:
+            parts.append(v)
+    for tag in (entry.get("tags") or []):
+        v = _recall_literal_text(tag)
+        if v:
+            parts.append(v)
+    hay = "|".join(parts)
+    if not hay:
+        return empty
+    if q in hay:
+        return {"literal": 1.0, "whole": True, "terms": 1, "total": 1, "coverage": 1.0}
+    terms = []
+    for raw in _RECALL_TERM_SPLIT_RE.split(str(keyword or "")):
+        nt = _recall_literal_text(raw)
+        if len(nt) >= 2 and nt not in terms:
+            terms.append(nt)
+    if not terms:
+        return empty
+    hits = 0
+    partial = 0.0
+    for term in terms:
+        if term in hay:
+            hits += 1
+            partial += 1.0
+            continue
+        if len(term) >= 4:
+            grams = [term[i:i + 2] for i in range(len(term) - 1)]
+            if grams:
+                g_hit = sum(1 for g in grams if g in hay)
+                cov = g_hit / float(len(grams))
+                if cov >= 0.6:
+                    partial += cov * 0.5
+    coverage = hits / float(len(terms))
+    literal = max(coverage, partial / float(len(terms)) * 0.6)
+    return {
+        "literal": round(min(1.0, literal), 4),
+        "whole": False,
+        "terms": hits,
+        "total": len(terms),
+        "coverage": round(coverage, 4),
+    }
+
+
 def recall_candidates_sync(
     group_id: str,
     query_vector: list,
     *,
+    keyword: str = "",
     top_k: int = RECALL_TOP_K,
     min_score: float = RECALL_MIN_SCORE,
 ) -> list:
-    """同步扫描某群语义索引，返回按余弦相似度降序的候选列表。"""
+    """同步扫描某群语义索引，返回按「向量余弦 + 字面命中加权」降序的混合召回候选列表。"""
     gid = str(group_id or "")
     if not gid or not query_vector:
         return []
@@ -233,11 +302,16 @@ def recall_candidates_sync(
         if not allow_restricted and (meta_items.get(name) or {}).get("restricted"):
             continue
         try:
-            score = _cosine(query_vector, vector)
+            base_score = _cosine(query_vector, vector)
         except Exception:
             continue
-        if score < min_score:
+        lit = recall_literal_match(keyword, entry) if keyword else {
+            "literal": 0.0, "whole": False, "terms": 0, "total": 0, "coverage": 0.0,
+        }
+        literal_ok = bool(lit["whole"]) or float(lit["coverage"]) >= 1.0
+        if base_score < min_score and not literal_ok:
             continue
+        score = base_score + RECALL_LITERAL_BOOST * float(lit["literal"])
         speaker = str(entry.get("speaker") or "").strip()
         info = meta_items.get(name) or {}
         subject_uids = quote_subject_user_ids(info)
@@ -267,6 +341,9 @@ def recall_candidates_sync(
             {
                 "id": name,
                 "score": round(score, 4),
+                "score_vec": round(base_score, 4),
+                "literal": round(float(lit["literal"]), 4),
+                "literal_terms": int(lit["terms"]),
                 "who": who,
                 "pid": pid,
                 "caption": str(entry.get("caption") or "")[:160],
@@ -405,6 +482,8 @@ def slim_candidate(row: dict) -> dict:
         "who": str(row.get("who") or "群友")[:16],
         "caption": str(row.get("caption") or "")[:60],
     }
+    if float(row.get("literal") or 0) > 0:
+        out["hit"] = "literal"
     tags = [str(tag)[:8] for tag in (row.get("tags") or [])][:2]
     if tags:
         out["tags"] = tags

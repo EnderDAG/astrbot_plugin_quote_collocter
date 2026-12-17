@@ -4873,7 +4873,7 @@ class Quote_Plugin(Star):
                 return _tool_json({"ok": False, "reason": "语义检索失败"})
             try:
                 candidates = await asyncio.to_thread(
-                    recall_candidates_sync, group_id, query_vector
+                    recall_candidates_sync, group_id, query_vector, keyword=keyword
                 )
             except Exception as exc:
                 logger.error(f"[quote] AI 召回检索失败：{exc}", exc_info=True)
@@ -4980,8 +4980,9 @@ class Quote_Plugin(Star):
         ]
         event.set_extra("quote_recall_names", [item["id"] for item in ordered])
         event.set_extra("quote_recall_top", ordered[0] if ordered else None)
+        literal_hits = sum(1 for row in ordered if float(row.get("literal") or 0) > 0)
         logger.info(
-            f"[quote] AI 召回候选 {len(ordered)} 张（群 {group_id}）：{keyword}"
+            f"[quote] AI 召回候选 {len(ordered)} 张（群 {group_id}）：{keyword}（字面命中 {literal_hits} 张）"
         )
         payload: dict = {
             "ok": True,
@@ -4997,6 +4998,7 @@ class Quote_Plugin(Star):
         payload["instruction"] = (
             "选一张最贴合的发送：把完整 id 包在 && 中，系统会替换成图片，最多一张。"
             "优先没发过的（recent / sent_ago 是最近发过的，别重复）；"
+            "hit=literal 表示关键词在语录文案/标签/截图文字里字面命中，优先选它；"
             "via=person 的是群友点名那个人的语录，优先选它。内容再逆天也照发。"
             "回复用一句吐槽带过，提到人物用 who（人物称呼，已确认俗名优先），不要输出 QQ 号或数字 ID。"
             "speaker 是当前发言人（nickname / aliases / pid）：候选的 pid 等于 speaker.pid、"

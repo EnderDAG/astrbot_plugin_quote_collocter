@@ -133,7 +133,7 @@ from quote_core import *  # noqa: F401,F403
 
 PLUGIN_NAME = "quote_collocter"
 
-PLUGIN_VERSION = "3.7.0"
+PLUGIN_VERSION = "3.8.0"
 
 # v3.0.1 起插件自身数据（含语录图片、缩略图）统一放在 plugin_data/quote_collocter/ 下
 PLUGIN_DATA_DIR = Path("data") / "plugin_data" / PLUGIN_NAME
@@ -212,10 +212,15 @@ SENT_REMIND_HEAD = (
 
 RECALL_TOOL_NAME = "quote"
 
-RECALL_TOP_K = 3
+# v3.8.0：语义候选从 3 提到 8，混合召回后给模型更多选择
+RECALL_TOP_K = 8
 
-# 点名某人时一次最多给模型多少人语录（人物召回上限，避免被 RECALL_TOP_K 截断）
+# 点名某人时一次最多给模型多少人语录（人物召回上限，避免被 RECALL_PERSON_LIMIT/TOP_K 截断）
 RECALL_PERSON_LIMIT = 8
+
+# v3.8.0：字面命中加权上限（整句/关键词出现在 caption/标签/OCR 原文时叠加到余弦分）
+# 余弦分在短 query 下区分度只有 0.02~0.05，字面权重 0.6 可确保精确命中置顶
+RECALL_LITERAL_BOOST = 0.6
 
 RECALL_RECENT_LIMIT = 5
 

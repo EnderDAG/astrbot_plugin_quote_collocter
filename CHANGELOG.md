@@ -1,3 +1,9 @@
+## v3.8.0（2026-12-17）
+- AI 召回从「纯向量 Top3」升级为「字面命中 + 向量」混合召回：新增 `recall_literal_match(keyword, entry)`，对 caption、tags、OCR `visible_text`、tone 去空白标点后做整句/分词/2-gram 字面匹配，字面命中按 `RECALL_LITERAL_BOOST = 0.6` 叠加到余弦分，精确命中置顶；整句字面命中的候选即使余弦分低于 `RECALL_MIN_SCORE` 也不再被过滤。
+- 候选上限 `RECALL_TOP_K` 由 3 提高到 8，`slim_candidate` 对字面命中候选带 `hit: "literal"` 提示，召回日志增加「字面命中 N 张」，指令要求模型优先选字面命中项。
+- `_tool_recall` 调用 `recall_candidates_sync(..., keyword=keyword)`；候选新增内部字段 `score_vec / literal / literal_terms` 便于调试（不下发给模型）。
+- 同步双端：DSH 版（0.24.0）同步实现字面加权与混合检索（本地 BM25 短语加权 + 向量路径字面加权）。
+
 ## v3.7.0（2026-12-15）
 - 新增 `quote_semantic.py`：向量/语义模型配置持久化到 SQLite `doc` 表（密钥脱敏返回）、`list_host_model_providers`、`CustomEmbeddingProvider`（维度自动探测与 400 dimensions 回退）、自定义 OpenAI 兼容请求、`test_semantic_model_config` 连通性测试。
 - 管理页新增「语义模型」配置区与连通性测试；`GET/POST semantic/models`、`POST semantic/models/test` 路由接入一键语义化、自动打标、协作重跑、查重与 AI 召回全链路。
